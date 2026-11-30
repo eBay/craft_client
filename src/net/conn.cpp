@@ -171,12 +171,32 @@ std::expected< craft_conn, net_error > craft_conn::connect(std::string const& ho
     return adopt(fd);
 }
 
+namespace {
+// io_uring_wait_cqe / _timeout, retried when a signal interrupts the wait (-EINTR): the operation is still in flight.
+int wait_cqe(io_uring* ring, io_uring_cqe** cqe) {
+    int w;
+    do {
+        w = io_uring_wait_cqe(ring, cqe);
+    } while (w == -EINTR);
+    return w;
+}
+__kernel_timespec until(std::chrono::steady_clock::time_point deadline) {
+    auto const now = std::chrono::steady_clock::now();
+    auto const rem = deadline > now ? deadline - now : std::chrono::steady_clock::duration::zero();
+    auto const secs = std::chrono::duration_cast< std::chrono::seconds >(rem);
+    __kernel_timespec ts{};
+    ts.tv_sec = secs.count();
+    ts.tv_nsec = std::chrono::duration_cast< std::chrono::nanoseconds >(rem - secs).count();
+    return ts;
+}
+} // namespace
+
 int craft_conn::io_send(std::span< uint8_t const > d) {
     io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
     io_uring_prep_send(sqe, fd_, d.data(), d.size(), MSG_NOSIGNAL);
     if (io_uring_submit(&ring_) < 0) return -1;
     io_uring_cqe* cqe = nullptr;
-    if (io_uring_wait_cqe(&ring_, &cqe) < 0) return -1;
+    if (wait_cqe(&ring_, &cqe) < 0) return -1;
     int const res = cqe->res;
     io_uring_cqe_seen(&ring_, cqe);
     return res;
@@ -185,26 +205,24 @@ int craft_conn::io_send(std::span< uint8_t const > d) {
 int craft_conn::io_send(std::span< uint8_t const > d, std::chrono::steady_clock::time_point deadline) {
     io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
     io_uring_prep_send(sqe, fd_, d.data(), d.size(), MSG_NOSIGNAL);
-    if (io_uring_submit(&ring_) < 0) return -1;
+    if (io_uring_submit(&ring_) < 0) return -1; // not submitted: the kernel never saw `d`
     io_uring_cqe* cqe = nullptr;
-    auto const now = std::chrono::steady_clock::now();
-    auto const rem = deadline > now ? deadline - now : std::chrono::steady_clock::duration::zero();
-    auto const secs = std::chrono::duration_cast< std::chrono::seconds >(rem);
-    __kernel_timespec ts{};
-    ts.tv_sec = secs.count();
-    ts.tv_nsec = std::chrono::duration_cast< std::chrono::nanoseconds >(rem - secs).count();
-    int const w = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
-    if (w == -ETIME) {
-        // The peer is not draining. Shut the socket down so the send completes (with an error), and reap that
-        // completion: only then is `d` no longer referenced by the kernel.
-        ::shutdown(fd_, SHUT_RDWR);
-        if (io_uring_wait_cqe(&ring_, &cqe) == 0) io_uring_cqe_seen(&ring_, cqe);
-        return -2;
+    int w;
+    do {
+        auto ts = until(deadline);
+        w = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+    } while (w == -EINTR);
+    if (w == 0) {
+        int const res = cqe->res;
+        io_uring_cqe_seen(&ring_, cqe);
+        return res;
     }
-    if (w < 0) return -1;
-    int const res = cqe->res;
-    io_uring_cqe_seen(&ring_, cqe);
-    return res;
+    // Timed out (or the wait failed): the send is still in flight and `d` still referenced. Shut the socket down so
+    // it completes, and reap that completion before returning -- whatever the reason we stopped waiting. A wait on a
+    // valid ring fails only with -EINTR, which wait_cqe retries.
+    ::shutdown(fd_, SHUT_RDWR);
+    if (wait_cqe(&ring_, &cqe) == 0) io_uring_cqe_seen(&ring_, cqe);
+    return w == -ETIME ? -2 : -1;
 }
 
 int craft_conn::io_recv(std::span< uint8_t > d, std::optional< std::chrono::steady_clock::time_point > deadline) {
@@ -220,11 +238,14 @@ int craft_conn::io_recv(std::span< uint8_t > d, std::optional< std::chrono::stea
         __kernel_timespec ts{};
         ts.tv_sec = secs.count();
         ts.tv_nsec = std::chrono::duration_cast< std::chrono::nanoseconds >(rem - secs).count();
-        int const w = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+        int w;
+        do {
+            w = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
+        } while (w == -EINTR); // a signal: the recv is still in flight, keep waiting (same deadline)
         if (w == -ETIME) return -2; // timed out; the recv SQE is still in flight -> the caller resets us
         if (w < 0) return -1;
     } else {
-        if (io_uring_wait_cqe(&ring_, &cqe) < 0) return -1;
+        if (wait_cqe(&ring_, &cqe) < 0) return -1;
     }
     int const res = cqe->res;
     io_uring_cqe_seen(&ring_, cqe);

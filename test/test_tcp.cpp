@@ -33,7 +33,8 @@
 #include "net/tcp_server.hpp"
 #include "net/tcp_peer.hpp"
 #include "registry_mgr.hpp"
-#include "helper.hpp" // registry_key
+#include "helper.hpp"                  // registry_key
+#include "raft/raft_state_machine.hpp" // InternalLoginMsg
 
 #include <atomic>
 #include <optional>
@@ -489,4 +490,20 @@ TEST(CraftConn, SendIsBoundedWhenThePeerStopsReading) {
     EXPECT_FALSE(conn->send_all(big, std::chrono::milliseconds{300}));
     EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds{10});
     acc.join();
+}
+
+// The login's watermark rides the replicated InternalLogin entry: every replica truncates above it and records it
+// for slot provenance. An entry logged before the field existed decodes with the watermark marked unknown (not -1,
+// which would mean "drop every slot").
+TEST(CraftRaftEntries, InternalLoginCarriesItsWatermark) {
+    craft::InternalLoginMsg const m{.client_token = 9, .term = 4, .rs_commit_lsn = 1234};
+    nlohmann::json j = m;
+    auto const back = j.get< craft::InternalLoginMsg >();
+    EXPECT_EQ(back.term, 4u);
+    EXPECT_EQ(back.rs_commit_lsn, 1234);
+    EXPECT_TRUE(back.watermark_known);
+
+    j.erase("rs_commit_lsn"); // an entry from before
+    auto const old = j.get< craft::InternalLoginMsg >();
+    EXPECT_FALSE(old.watermark_known);
 }

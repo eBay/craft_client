@@ -718,14 +718,14 @@ void RaftReplica::internal_login(InternalLoginMsg m) {
         std::lock_guard< std::mutex > g{mu_};
         state_.client_token = m.client_token;
         state_.term = m.term;
-        logins_[m.term] = m.rs_commit_lsn;
+        if (m.watermark_known) logins_[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
         on_state_changed();
         if (pending_login_timer_) {
             watchdog_->cancel(*pending_login_timer_);
             pending_login_timer_.reset();
         }
     }
-    if (m.rs_commit_lsn >= 0) { cold_truncate_above(m.rs_commit_lsn); }
+    if (m.watermark_known && m.rs_commit_lsn >= 0) { cold_truncate_above(m.rs_commit_lsn); }
     {
         std::lock_guard< std::mutex > lk(login_mu_);
         login_done_ = true;
