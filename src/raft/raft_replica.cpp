@@ -725,7 +725,9 @@ void RaftReplica::internal_login(InternalLoginMsg m) {
             pending_login_timer_.reset();
         }
     }
-    if (m.watermark_known && m.rs_commit_lsn >= 0) { cold_truncate_above(m.rs_commit_lsn); }
+    // A known watermark of -1 is a real one: the login dropped every slot. Only an unknown watermark (an entry logged
+    // before the field existed) truncates nothing.
+    if (m.watermark_known) { cold_truncate_above(m.rs_commit_lsn); }
     {
         std::lock_guard< std::mutex > lk(login_mu_);
         login_done_ = true;

@@ -233,15 +233,11 @@ int craft_conn::io_recv(std::span< uint8_t > d, std::optional< std::chrono::stea
     if (deadline) {
         auto const now = std::chrono::steady_clock::now();
         if (*deadline <= now) return -2; // already past; recv SQE left pending
-        auto const rem = *deadline - now;
-        auto const secs = std::chrono::duration_cast< std::chrono::seconds >(rem);
-        __kernel_timespec ts{};
-        ts.tv_sec = secs.count();
-        ts.tv_nsec = std::chrono::duration_cast< std::chrono::nanoseconds >(rem - secs).count();
         int w;
         do {
+            auto ts = until(*deadline); // recomputed per attempt: a signal must not restart the full wait
             w = io_uring_wait_cqe_timeout(&ring_, &cqe, &ts);
-        } while (w == -EINTR); // a signal: the recv is still in flight, keep waiting (same deadline)
+        } while (w == -EINTR); // a signal: the recv is still in flight, keep waiting until the same deadline
         if (w == -ETIME) return -2; // timed out; the recv SQE is still in flight -> the caller resets us
         if (w < 0) return -1;
     } else {
