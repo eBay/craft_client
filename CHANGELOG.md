@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+- **A failed write is resolved at the next login, not during the session.** A sub-quorum write no longer fires the
+  client-requested resolution round: the application gets the error, the slot pins the frontier, and overlapping
+  reads are served as of just before it -- until the unresolved window passes the tracker's scan cap
+  (`max(1024, 8 × max_inflight)` writes later), after which they fail `NO_QUORUM`. Nothing behind the slot is retired (overlay, tracker, the
+  replicas' journals) until the next login: the session is expected to end, as the volume detaches on the error. The next login fills the slot from a live holder or declares it Empty
+  (HomeBlocks `docs/craft/resync.md` §4.4-§4.5: mid-session verdicts raced in-flight acks). The resolution driver,
+  its want watermark, the per-member resolution gates and the replace-member resolution hand-off are removed;
+  `request_resolution` and the wire `resolve` op stay for compatibility.
+- The TCP transport drops the connection on a send failure that left part of a frame on the socket, so a partially
+  sent frame is never followed by the next message's bytes. A failure before any byte went out (for example, no
+  free SQE) keeps the connection.
+- The in-memory reference cluster's login resolves every unresolved slot up to its starting point.
+
 ## 0.6.0
 
 ### Added
