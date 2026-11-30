@@ -241,7 +241,10 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
     // A failed (sub-quorum, not provably-absent) slot pins the frontier. It is NOT resolved during the session:
     // the application gets the error (XFS then goes offline and the volume detaches), and the next login
     // resolves the slot under the login fence -- filled from a holder or declared Empty (HomeBlocks
-    // docs/craft/resync.md §4.4). Overlapping reads keep being served as of just before the slot meanwhile.
+    // docs/craft/resync.md §4.4). Overlapping reads keep being served as of just before the slot meanwhile, but only
+    // until the unresolved window passes the tracker's scan cap (max(1024, 8 x max_inflight) writes later): then they
+    // fail NO_QUORUM. Nothing behind the slot is retired until the next login either -- see docs/client-internals.md,
+    // "The bound". The session is expected to end (the volume detaches on the error).
     co_return std::unexpected(last_err ? last_err : make_error_condition(craft_error::NO_QUORUM));
 }
 

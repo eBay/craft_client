@@ -328,6 +328,36 @@ TEST(CraftClient, N3_NextLoginDropsAFailedWriteNobodyHolds) {
     }
 }
 
+// A stale old-session copy whose dLSN was reused must not win when the reused copy's holders are down (review on #6).
+// Session 1: C alone holds dLSN 2 = X <- D_old (failed). Login L2 runs without C and starts at 0, dropping it.
+// Session 2: dLSN 1 = X <- D_new is acked by A and B; dLSN 2 = Y fails, held only by B. Login L3 runs with {A, C}
+// (B down): C's dLSN 2 is the only copy, but L2 dropped it, so it must not be installed and committed over D_new.
+TEST(CraftClient, N3_LoginSkipsACopyALaterLoginDropped) {
+    auto cl = make_cluster(3);
+    auto const id = [&](int i) { return craft::mem_replica_id(cl.vid, i); };
+    auto const X = 7, Y = 9;
+    auto v0 = page_of(0x90), d_old = page_of(0x91), d_new = page_of(0x92), y = page_of(0x93);
+    ASSERT_TRUE(wr(*cl.client, 3, v0)); // dLSN 0, everywhere
+    cl.set.net->force_subquorum({id(2)});
+    EXPECT_FALSE(wr(*cl.client, 4, v0));    // dLSN 1: only C
+    EXPECT_FALSE(wr(*cl.client, X, d_old)); // dLSN 2: only C
+    cl.set.net->clear_faults();
+
+    cl.set.replicas[2]->set_up(false); // C misses L2
+    auto s2 = relogin(cl, TOKEN + 1);
+    ASSERT_EQ(s2->commit_lsn(), 0) << "L2 starts at 0: C's dLSNs 1 and 2 are dropped";
+    ASSERT_TRUE(wr(*s2, X, d_new)); // dLSN 1 (reused): A and B
+    cl.set.net->force_subquorum({id(1)});
+    EXPECT_FALSE(wr(*s2, Y, y)); // dLSN 2 (reused): only B
+    cl.set.net->clear_faults();
+
+    cl.set.replicas[1]->set_up(false); // B misses L3
+    cl.set.replicas[2]->set_up(true);
+    auto s3 = relogin(cl, TOKEN + 2);
+    EXPECT_EQ(rd(*s3, X), d_new) << "the acked write survives; C's dropped session-1 copy is not resurrected";
+    EXPECT_EQ(rd(*s3, Y), page_of(0)) << "dLSN 2 has no live holder: Empty";
+}
+
 // The login's Empty verdict for a hole BELOW later writes: a failed write nobody holds sits between two acked ones.
 // The login declares it Empty on every member, its commit advances past it to the newest write, the later write
 // keeps its data, and the hole's LBA reads as of before the failed write (review on #6).

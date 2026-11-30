@@ -102,6 +102,8 @@ public:
     void bump_conn_gen_for_test() noexcept { ++conn_gen_; }
     // Test seam: the teardown a recv fault runs (fail every pending op, free the send slot by force).
     void fail_all_for_test() noexcept { fail_all(); }
+    // Test seam: the teardown the pump runs when it has no SQE to re-arm its recv (the connection is wedged).
+    void pump_wedged_for_test() noexcept { wedged(); }
 
     // Stop the pump, close the fd, and fail every pending leg. The CALLER must have quiesced the ring (no SQE of
     // ours left un-reaped) before this destroys the pump frame -- same rule as ublkpp's queue_service dtor: the
@@ -165,6 +167,7 @@ private:
         void await_suspend(std::coroutine_handle<> h) noexcept { c->send_waiters_.push_back({h, &granted, &epoch}); }
         bool await_resume() const noexcept { return granted; }
     };
+    void wedged() noexcept; // the pump cannot re-arm its recv: drop the socket, then fail every waiter
     void release_send(uint64_t epoch) noexcept; // hand the slot to the next parked op, or free it (if still ours)
 
     // Frame `op_hdr` + `body` as `o` at a fresh request_id, send it on the ring, and await the reply via the

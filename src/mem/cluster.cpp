@@ -341,6 +341,18 @@ std::vector< MemCraftReplica* > MemTransport::live_replicas_locked() const {
 // session switch, this is where a failed (sub-quorum) write is resolved: it completes late if any live member
 // holds it, and is voided otherwise (HomeBlocks docs/craft/resync.md §4.4).
 void MemTransport::resolve_slots_upto(std::vector< MemCraftReplica* > const& live, int64_t upto) {
+    // Copies a later login dropped are not live: a member that missed the login still holds them, and their dLSNs
+    // may have been reused since (a copy written at session t is dropped if the first login after t starts below it).
+    std::map< uint64_t, int64_t > logins;
+    {
+        std::lock_guard< std::mutex > g{mu_};
+        logins = logins_;
+    }
+    auto const dropped = [&](int64_t d, uint64_t t) {
+        auto const it = logins.upper_bound(t);
+        return it != logins.end() && it->second < d;
+    };
+
     // Everything <= a member's commit_lsn is contiguously present there, so the min over the live set bounds
     // the scan: below it nothing can be unresolved.
     int64_t floor = std::numeric_limits< int64_t >::max();
@@ -362,6 +374,7 @@ void MemTransport::resolve_slots_upto(std::vector< MemCraftReplica* > const& liv
                     verdicted = true;
                     break;
                 }
+                if (dropped(d, s->term)) continue; // an old session's copy a later login dropped: not a holder
                 if (!copy || s->term > copy->term) copy = std::move(s);
             }
         }
@@ -404,6 +417,10 @@ result< LoginResult > MemTransport::run_login(MemCraftReplica* caller, uint64_t 
     // Phase 1b: resolve every unresolved slot <= rs (fill from a holder, or verdict Empty) -- failed writes of the
     // previous session are decided here, not mid-session.
     resolve_slots_upto(live, rs);
+    {
+        std::lock_guard< std::mutex > g{mu_};
+        logins_[nt] = rs; // this login dropped everything above rs from the sessions before it
+    }
     // Phase 2: SyncRSCommitLSN(rs) applied to all live members.
     for (auto* r : live)
         r->cold_apply_sync(rs, client_token);

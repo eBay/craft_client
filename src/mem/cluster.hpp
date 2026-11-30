@@ -163,7 +163,7 @@ public:
 
 private:
     // Leader resolution step over the live set, shared by run_login and run_resolution (see cluster.cpp).
-    static void resolve_slots_upto(std::vector< MemCraftReplica* > const& live, int64_t upto);
+    void resolve_slots_upto(std::vector< MemCraftReplica* > const& live, int64_t upto);
     // What a suspended op resumes on. Single-shot and completed from a service thread; the awaiting
     // coroutine resumes there, which is why nothing here may hold mu_ across a co_await.
     using sleep_event = sisl::async::shared_awaitable< std::monostate >;
@@ -221,6 +221,10 @@ private:
     std::unordered_map< peer_id_t, MemCraftReplica*, uuid_hash > by_id_;
     peer_id_t leader_{};
     uint64_t term_{0};
+    // Every login, term -> its starting point rs (guarded by mu_). A member that missed a login still holds the slots
+    // that login dropped (above its rs); the model has no InternalLogin replay, so the resolution scan skips such a
+    // copy instead (see resolve_slots_upto).
+    std::map< uint64_t, int64_t > logins_;
     uint32_t lba_size_{0}; // volume block size (bytes)
     uint64_t capacity_{0}; // volume size (bytes); reported at login as the driver's device geometry
     uint32_t max_tx_{

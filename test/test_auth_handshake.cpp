@@ -765,6 +765,48 @@ TEST(CraftAuthHandshake, OnRingLateShortSendStopsAfterAReconnect) {
     replica.join();
 }
 
+// The pump's no-SQE teardown happens while a frame is mid-send (review on #6, must-fix): the socket is dropped
+// before the slot is freed, so the next op cannot send its whole frame behind the fragment on the same socket -- it
+// reconnects first, and the fragment's owner fails as never delivered.
+TEST(CraftAuthHandshake, OnRingWedgedPumpDropsTheSocketBeforeFreeingTheSlot) {
+    auto rs = replica_script{};
+    rs.enforce = false;
+    rs.connections = 2;
+    scripted_replica replica{rs};
+    {
+        ring_session ring{replica.port(), std::nullopt};
+        ASSERT_TRUE(ring.ready().has_value());
+
+        auto* conn = ring.conn.get();
+        int calls = 0;
+        bool ready_after_wedge = true;
+        ring.conn->set_send_fault_for_test([&, conn](std::size_t, std::size_t) -> long {
+            if (++calls == 1) return 10; // A: the first 10 bytes of its frame go out
+            if (calls == 2) {            // before A's next send: the pump finds no SQE
+                conn->pump_wedged_for_test();
+                ready_after_wedge = conn->ready();
+            }
+            return 0;
+        });
+        auto a = std::make_shared< ka_result >();
+        issue_conn_keep_alive(conn, a).detach();
+        ASSERT_TRUE(ring.driver.drive_until([&] { return a->has_value(); }));
+        ASSERT_FALSE(a->value().has_value());
+        EXPECT_EQ(a->value().error(), net::net_error::send);
+        EXPECT_FALSE(ready_after_wedge) << "the wedged socket is not reusable";
+
+        ring.conn->set_send_fault_for_test(nullptr);
+        ASSERT_TRUE(ring.ready().has_value()) << "the next op reconnects";
+        auto b = std::make_shared< ka_result >();
+        issue_conn_keep_alive(conn, b).detach();
+        ASSERT_TRUE(ring.driver.drive_until([&] { return b->has_value(); }));
+        EXPECT_TRUE(b->value().has_value()) << "on a fresh socket, not behind A's fragment";
+        ring.driver.drain_for(std::chrono::milliseconds{50});
+    }
+    replica.join();
+    EXPECT_EQ(replica.accepted(), 2);
+}
+
 // An op queued for the send slot when the connection is torn down never sends anything: it fails with `send`
 // (provably never delivered), not `closed` (delivery uncertain) -- callers retire a never-delivered write's slot
 // instead of pinning it until the next login (review on craft_client #6).

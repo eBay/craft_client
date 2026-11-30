@@ -67,6 +67,14 @@ void craft_async_conn::drop_fd() noexcept {
     ready_ = false;
 }
 
+void craft_async_conn::wedged() noexcept {
+    // Drop the socket BEFORE failing everyone: fail_all() frees the send slot while its owner may be mid-frame, and a
+    // socket left usable (ready_) would let the next op send its whole frame behind that fragment. With the fd gone,
+    // the owner's remaining send fails and every later op reconnects first.
+    drop_fd();
+    fail_all();
+}
+
 void craft_async_conn::release_send(uint64_t epoch) noexcept {
     if (epoch != send_epoch_) return; // fail_all() took the slot back meanwhile: it is not ours to release
     if (send_waiters_.empty()) {
@@ -178,9 +186,8 @@ sisl::async::disk_task< int > craft_async_conn::run_pump() {
         sisl::async::cqe_awaitable ev;
         auto* sqe = acquire_sqe();
         if (nullptr == sqe) {
-            // No SQE for the recv: without a live recv nothing can complete, so this connection is wedged. Fail
-            // every waiter rather than hang; the next op reconnects.
-            fail_all();
+            // No SQE for the recv: without a live recv nothing can complete, so this connection is wedged.
+            wedged();
             co_return 0;
         }
         ::io_uring_prep_recv(sqe, fd_, recv_scratch_.data(), recv_scratch_.size(), 0);

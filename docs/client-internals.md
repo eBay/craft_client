@@ -119,7 +119,15 @@ A `failed` outcome is **resolved at the next login, not during the session**. Th
 production XFS then goes offline and the volume is detached), the failed slot pins the frontier `F`, and reads that
 overlap it keep being served as of just before it (see *Why per-block*). The client sends no resolution request.
 The next login decides the slot under the login fence: if a live member holds it, it is filled everywhere (the
-write completed late); if nobody holds it, the login's starting point is below it and the dLSN is simply reused.
+write completed late). If nobody holds it and it is the last slot, the login's starting point is below it and the
+dLSN is reused; a hole below later writes is declared Empty instead, and the later writes keep their data.
+
+**The bound.** While the slot is unresolved, nothing behind it is retired: `F` stops, so do the overlay fold, the
+tracker's truncation and the `commit_lsn` / `all_committed_lsn` the client sends, and every replica's journal keeps
+growing with each write. Overlapping reads are served as of just before the slot only until the unresolved window
+passes the tracker's scan cap (`max(1024, 8 × max_inflight)` writes later); after that every read overlapping it fails
+with `NO_QUORUM`. That is acceptable because the application detaches the volume on the write error (XFS goes
+offline), so the session ends after the I/Os already queued. The client does not enforce that itself.
 The `request_resolution` verb and the wire `resolve` op still exist for compatibility but are no longer used by
 the client. Background: HomeBlocks `docs/craft/resync.md` §4.4-§4.5 (mid-session verdicts raced in-flight acks).
 
