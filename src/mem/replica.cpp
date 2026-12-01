@@ -14,6 +14,8 @@
  *********************************************************************************/
 
 #include "mem/replica.hpp"
+
+#include <craft/wire.hpp>  // k_fetch_max_slots, k_default_max_tx
 #include "mem/cluster.hpp" // the full MemTransport type
 
 #include <algorithm>
@@ -99,7 +101,7 @@ async_status MemCraftReplica::logout(client_hdr hdr) {
     if (net_ && !is_up()) co_return fail(craft_error::REPLICA_DOWN);
     {
         std::lock_guard< std::mutex > g{mu_};
-        if (hdr.term != state_.term) co_return fail(craft_error::STALE_TERM);
+        if (!session_current_locked(hdr.term)) co_return fail(craft_error::STALE_TERM);
     }
     co_return net_ ? net_->run_logout(this, hdr.term) : ok();
 }
@@ -211,14 +213,15 @@ async_result< resolution_result > MemCraftReplica::request_resolution(::io_uring
     // Term-fenced like logout: a deposed client must not be able to void the successor's in-flight slots.
     {
         std::lock_guard< std::mutex > g{mu_};
-        if (hdr.term != state_.term) co_return fail(craft_error::STALE_TERM);
+        if (!session_current_locked(hdr.term)) co_return fail(craft_error::STALE_TERM);
     }
     co_return net_->run_resolution(this, hdr.term, upto);
 }
 
-async_result< lsn_pair > MemCraftReplica::get_rs_commit_lsn(uint64_t, bool) { co_return do_lsns(); }
-async_result< std::vector< JournalSlot > > MemCraftReplica::fetch_data(std::vector< int64_t > lsns) {
-    co_return do_fetch(lsns);
+async_result< poll_reply > MemCraftReplica::get_rs_commit_lsn(peer_ctx const&, bool) { co_return do_poll(); }
+async_result< fetch_result > MemCraftReplica::fetch_data(peer_ctx const&, std::vector< lsn_range > ranges,
+                                                         uint64_t max_bytes) {
+    co_return do_fetch(ranges, max_bytes != 0 ? max_bytes : wire::k_default_max_tx);
 }
 
 // ── synchronous cores ──
@@ -237,7 +240,7 @@ result< lsn_pair > MemCraftReplica::do_write(client_hdr hdr, int64_t dlsn, uint6
         return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) {
+    if (!session_current_locked(hdr.term)) {
         ++stale_term_writes_;
         return fail(craft_error::STALE_TERM);
     }
@@ -270,7 +273,7 @@ result< read_result > MemCraftReplica::do_read(client_hdr hdr, int64_t read_lsn,
     }
     if (dest.size < len) { return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); }
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     apply_up_to(hdr.commit_lsn);                           // piggybacked commit: advance the frontier opportunistically
     reads_served_.fetch_add(1, std::memory_order_relaxed); // test observability: witness read routing
     return read_result{read_range(read_lsn, addr, len, dest), lsn_pair{state_.commit_lsn, state_.last_append_lsn}};
@@ -279,7 +282,7 @@ result< read_result > MemCraftReplica::do_read(client_hdr hdr, int64_t read_lsn,
 result< lsn_pair > MemCraftReplica::do_keep_alive(client_hdr hdr) {
     std::lock_guard< std::mutex > g{mu_};
     // Term-fenced: a stale client must NOT reset the liveness watchdog (that would block failover).
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     keepalives_served_.fetch_add(1, std::memory_order_relaxed); // test observability: the client's liveness drive
     apply_up_to(hdr.commit_lsn);
     // watchdog reset + journal reclaim below min(hdr.all_committed_lsn, commit_lsn) are deferred seams.
@@ -300,25 +303,42 @@ status MemCraftReplica::do_truncate(int64_t lsn) {
     return ok();
 }
 
-result< std::vector< JournalSlot > > MemCraftReplica::do_fetch(std::vector< int64_t > const& lsns) {
+poll_reply MemCraftReplica::do_poll() {
     std::lock_guard< std::mutex > g{mu_};
-    std::vector< JournalSlot > out;
-    for (auto lsn : lsns) {
-        auto it = journal_->find(lsn);
-        if (it == journal_->end()) continue; // not-present-here => omit
-        auto const& s = it->second;
-        JournalSlot js;
-        js.lsn = lsn;
-        js.is_empty = s.is_empty;
-        js.all_zeros = s.all_zeros;
-        js.lba = s.lba;
-        js.len = s.len;
-        if (!s.all_zeros && !s.is_empty && s.bytes) {
-            // seam: the sg_list points into the slot's owned buffer (valid while the slot lives).
-            js.data.size = s.bytes->size();
-            js.data.iovs.push_back(iovec{s.bytes->data(), s.bytes->size()});
+    return poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term,
+                      std::max(state_.term, fence_term_), -1, false};
+}
+
+fetch_result MemCraftReplica::do_fetch(std::vector< lsn_range > const& ranges, uint64_t data_budget) {
+    std::lock_guard< std::mutex > g{mu_};
+    fetch_result out;
+    out.session_term = state_.term;
+    uint64_t data = 0;
+    for (auto const& r : ranges) {
+        for (auto it = journal_->lower_bound(r.lo); it != journal_->end() && it->first <= r.hi; ++it) {
+            auto const& s = it->second;
+            bool const has_data = !s.all_zeros && !s.is_empty && s.bytes;
+            uint64_t const bytes = has_data ? s.bytes->size() : 0;
+            // Stop before a slot that would overflow the reply -- but always serve at least one.
+            if (!out.slots.empty() && (out.slots.size() >= wire::k_fetch_max_slots || data + bytes > data_budget)) {
+                out.next = it->first;
+                return out;
+            }
+            JournalSlot js;
+            js.lsn = it->first;
+            js.term = s.term;
+            js.is_empty = s.is_empty;
+            js.all_zeros = s.all_zeros;
+            js.lba = s.lba;
+            js.len = s.len;
+            if (has_data) {
+                js.owned_data = s.bytes; // a reference, not a copy: a truncate or verdict cannot free it under us
+                js.data.size = s.bytes->size();
+                js.data.iovs.push_back(iovec{s.bytes->data(), s.bytes->size()});
+            }
+            data += bytes;
+            out.slots.push_back(std::move(js));
         }
-        out.push_back(std::move(js));
     }
     return out;
 }
@@ -328,7 +348,7 @@ result< std::vector< JournalSlot > > MemCraftReplica::do_fetch(std::vector< int6
 // (tombstoned, so a late arrival is rejected) and the frontier advances through them.
 result< resolution_result > MemCraftReplica::do_resolve_local(client_hdr hdr, int64_t upto) {
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     resolution_result out{upto, {}};
     for (int64_t d = state_.commit_lsn + 1; d <= upto; ++d) {
         auto it = journal_->find(d);
@@ -517,8 +537,8 @@ void MemCraftReplica::cold_apply_sync(int64_t rs_commit_lsn, uint64_t /*client_t
 }
 void MemCraftReplica::cold_fence(uint64_t term) {
     std::lock_guard< std::mutex > g{mu_};
-    state_.term = term; // old-session writes now fail STALE_TERM; the session itself is installed by cold_apply_login
-    on_state_changed();
+    // Old-session IO now fails STALE_TERM, and the new session isn't admitted until cold_apply_login installs it.
+    fence_term_ = std::max(fence_term_, term);
 }
 void MemCraftReplica::cold_apply_login(uint64_t client_token, uint64_t term) {
     std::lock_guard< std::mutex > g{mu_};
@@ -534,9 +554,12 @@ void MemCraftReplica::cold_apply_logout() {
 }
 void MemCraftReplica::cold_truncate_above(int64_t rs_commit_lsn) {
     std::lock_guard< std::mutex > g{mu_};
+    truncate_above_locked(rs_commit_lsn);
+    on_state_changed();
+}
+void MemCraftReplica::truncate_above_locked(int64_t rs_commit_lsn) {
     journal_->erase(journal_->upper_bound(rs_commit_lsn), journal_->end());
     state_.last_append_lsn = std::min(state_.last_append_lsn, rs_commit_lsn);
-    on_state_changed();
 }
 
 // ── resolution-round hooks (driven by MemTransport::run_resolution) ──

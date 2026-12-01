@@ -58,6 +58,16 @@ struct CraftPartitionState {
     int64_t last_append_lsn{-1}; // highest appended dLSN (may be uncommitted)
     uint64_t client_token{0};    // token from the last successful InternalLogin
     uint64_t term{0};            // current session term
+    // The highest RAFT log index whose entry this replica applied (-1: none). Persisted with the rest of the state, so
+    // a restart that replays the log (the state machine's commit index starts over) skips what was already applied:
+    // re-applying an old InternalLogin would truncate writes committed after it, an old Sync would re-void reused
+    // dLSNs. The reference model fronts one partition per replica, so one index suffices.
+    int64_t applied_raft_idx{-1};
+    // Every committed login whose watermark is known, term -> rs_commit_lsn: a fetched slot written at session term s
+    // was dropped by the first login after s if that login's watermark is below it (peer::dropped_by_a_later_login).
+    // Persisted with the rest of the state: a restart's replay skips the InternalLogins applied before it, so it can't
+    // rebuild this, and an empty history would accept a stale copy from a member that missed a login.
+    std::map< uint64_t, int64_t > logins;
 };
 
 // A read-only snapshot of one replica's CRAFT state, for observability (the craft_ublk REST endpoint and
@@ -171,8 +181,12 @@ public:
     // NOTE these are not yet reached THROUGH craft_peer: MemTransport's cold path (run_login / run_resolution) is
     // a friend and drives the cold_* / peek_* helpers below directly. Routing it through this interface is step
     // one of making the peer plane real; step two is allocating its opcodes (wire::op stops at 14).
-    async_result< lsn_pair > get_rs_commit_lsn(uint64_t term, bool is_login) override;
-    async_result< std::vector< JournalSlot > > fetch_data(std::vector< int64_t > lsns) override;
+    // The in-process model has one partition per replica and no RAFT term, so it accepts any partition id and any
+    // leader_raft_term (the TCP server checks the partition). It does not quiesce on is_login (MemTransport's login
+    // fences directly).
+    async_result< poll_reply > get_rs_commit_lsn(peer_ctx const& ctx, bool is_login) override;
+    async_result< fetch_result > fetch_data(peer_ctx const& ctx, std::vector< lsn_range > ranges,
+                                            uint64_t max_bytes) override;
 
     peer_id_t id() const override { return ep_.id; } // craft_replica
 
@@ -241,7 +255,12 @@ private:
     status do_truncate(int64_t lsn);
     result< resolution_result > do_resolve_local(client_hdr hdr, int64_t upto); // N=1 resolution (srv seam)
 protected:
-    result< std::vector< JournalSlot > > do_fetch(std::vector< int64_t > const& lsns);
+    // The positions a peer poll reports (the model has no separate fence and never reclaims from below).
+    poll_reply do_poll();
+    // The held slots in `ranges`, ascending, until `data_budget` bytes of slot data or wire::k_fetch_max_slots
+    // descriptors (always at least one slot); `next` is the first dLSN not covered. Each data slot shares the journal's
+    // buffer through owned_data, so it outlives mu_ while a reply is serialized.
+    fetch_result do_fetch(std::vector< lsn_range > const& ranges, uint64_t data_budget);
 
 private:
     // ── on-ring transport (a verb's non-null `q`) ──
@@ -281,6 +300,7 @@ protected:
     void cold_fence(uint64_t term);    // login fence: reject the old session's writes before the poll
     void cold_apply_login(uint64_t client_token, uint64_t term);
     void cold_truncate_above(int64_t rs_commit_lsn);
+    void truncate_above_locked(int64_t rs_commit_lsn);      // caller holds mu_
     void cold_install_slot(int64_t dlsn, MemJournalSlot s); // fill a hole; never overwrites an entry
     // Login reconciliation: install `s` where the slot is absent, or replace an uncommitted copy written at an OLDER
     // session term (a later login dropped it). Never touches a verdict, a committed slot, or a same/newer copy.
@@ -305,6 +325,13 @@ protected:
     std::shared_ptr< MemTransport > net_;
 
     CraftPartitionState state_;
+    // The login fence (guarded by mu_, in memory only): a login's poll raises it to the new session's term, and a
+    // session below it is refused (STALE_TERM) even while it is still state_.term. The poll fences without admitting:
+    // only the login's commit (InternalLogin, cold_apply_login) moves state_.term, after it truncated above the
+    // watermark, so no new-session write can land above the watermark before that truncation and be erased by it.
+    uint64_t fence_term_{0};
+    // The session `term` is admitted: it's the current one and no login poll has fenced it.
+    bool session_current_locked(uint64_t term) const { return term == state_.term && term >= fence_term_; }
     uint64_t stale_term_writes_{0}; // guarded by mu_; reported in stats()
     // shared_ptr for restart support using registry_manager.
     std::shared_ptr< journal_t > journal_; // dLSN -> slot (out-of-order arrival tolerated)

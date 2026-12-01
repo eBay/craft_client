@@ -41,7 +41,9 @@ inline void from_json(nlohmann::json const& j, SyncRSCommitLSNMsg& m) {
 struct InternalLoginMsg {
     uint64_t client_token{0};
     uint64_t term{0};
-    int64_t rs_commit_lsn{-1};
+    int64_t rs_commit_lsn{-1}; // the login's watermark: every replica truncates above it
+    // False for an entry logged before rs_commit_lsn was replicated: its watermark is unknown (not -1).
+    bool watermark_known{true};
 };
 
 inline void to_json(nlohmann::json& j, InternalLoginMsg const& m) {
@@ -49,11 +51,14 @@ inline void to_json(nlohmann::json& j, InternalLoginMsg const& m) {
         {"op", static_cast< int >(Operation::InternalLogin)},
         {"client_token", m.client_token},
         {"term", m.term},
+        {"rs_commit_lsn", m.rs_commit_lsn},
     };
 }
 inline void from_json(nlohmann::json const& j, InternalLoginMsg& m) {
     j.at("client_token").get_to(m.client_token);
     j.at("term").get_to(m.term);
+    m.watermark_known = j.contains("rs_commit_lsn");
+    if (m.watermark_known) j.at("rs_commit_lsn").get_to(m.rs_commit_lsn);
 }
 
 using raft_commit_cb_t = std::function< void(uint64_t log_idx, nlohmann::json const& j, std::string const& group_id) >;

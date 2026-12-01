@@ -155,10 +155,10 @@ void RaftReplica::replica_init(std::string const& replica_config_path) {
             .host = m.at("host").get< std::string >(),
             .raft_port = m.at("raft_port").get< uint16_t >(),
             .tcp_port = m.at("tcp_port").get< uint16_t >(),
-            .peer_client = (id == ep_.id)
-                ? nullptr
-                : std::make_shared< net::CraftTcpPeer >(m.at("host").get< std::string >(),
-                                                        m.at("tcp_port").get< uint16_t >(), id),
+            .peer_client = (id == ep_.id) ? nullptr
+                                          : std::make_shared< net::CraftTcpPeer >(
+                                                m.at("host").get< std::string >(), m.at("tcp_port").get< uint16_t >(),
+                                                id, std::chrono::milliseconds{0}, max_tx_),
         });
         reg->put< raft_peer_t >(raft_service::peer_id_key(id),
                                 std::make_shared< raft_peer_t >(std::make_pair(r->host, r->raft_port)));
@@ -182,8 +182,11 @@ void RaftReplica::raft_init() {
             }
             LOGDEBUG("commit[{}][partition={}]: applying SyncRSCommitLSN rs_commit_lsn={} empty_slots={}", log_idx,
                      boost::uuids::to_string(partition_uuid), m.rs_commit_lsn, m.empty_slots.size());
-            commit_worker_->push_task(
-                [this, partition_uuid, m = std::move(m)]() mutable { apply_sync(partition_uuid, std::move(m)); });
+            commit_worker_->push_task([this, log_idx, partition_uuid, m = std::move(m)]() mutable {
+                if (!begin_apply(log_idx)) return;
+                apply_sync(partition_uuid, std::move(m));
+                end_apply(log_idx);
+            });
             break;
         }
         case Operation::InternalLogin: {
@@ -196,7 +199,11 @@ void RaftReplica::raft_init() {
             }
             LOGDEBUG("commit[{}][partition={}]: applying InternalLogin term={} client_token={}", log_idx,
                      boost::uuids::to_string(partition_uuid), m.term, m.client_token);
-            commit_worker_->push_task([this, partition_uuid, m = std::move(m)]() mutable { internal_login(m); });
+            commit_worker_->push_task([this, log_idx, m = std::move(m)]() mutable {
+                if (!begin_apply(log_idx)) return;
+                internal_login(m);
+                end_apply(log_idx);
+            });
             break;
         }
         default:
@@ -207,6 +214,23 @@ void RaftReplica::raft_init() {
 
     raft_service_->add_commit_cb(std::move(commit_cb));
     LOGDEBUG("RaftReplica constructed [id={}] lba_size={}", boost::uuids::to_string(ep_.id), page_size_);
+}
+
+// Entries apply in log order on the commit worker. One at or below the persisted applied index was applied before a
+// restart replayed the log: skip it.
+bool RaftReplica::begin_apply(uint64_t log_idx) {
+    std::lock_guard< std::mutex > g{mu_};
+    if (static_cast< int64_t >(log_idx) <= state_.applied_raft_idx) {
+        LOGINFO("commit[{}]: already applied before a restart (applied up to {}), skipped", log_idx,
+                state_.applied_raft_idx);
+        return false;
+    }
+    return true;
+}
+void RaftReplica::end_apply(uint64_t log_idx) {
+    std::lock_guard< std::mutex > g{mu_};
+    state_.applied_raft_idx = std::max(state_.applied_raft_idx, static_cast< int64_t >(log_idx));
+    on_state_changed();
 }
 
 void RaftReplica::recover_partitions() {
@@ -294,19 +318,29 @@ RaftReplica::RaftReplica(raft_replica_params params) :
 
 RaftReplica::~RaftReplica() = default;
 
-result< lsn_pair > RaftReplica::do_get_rs_commit_lsn(uint64_t term, bool is_login) {
+poll_reply RaftReplica::do_get_rs_commit_lsn(uint64_t term, bool is_login) {
     std::unique_lock< std::mutex > lk{mu_};
-    auto const ret = lsn_pair{state_.commit_lsn, state_.last_append_lsn};
+    // Report the session term the poll found, and the term it is fenced at now.
+    auto ret = poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term,
+                          std::max(state_.term, fence_term_), -1, false};
     if (!is_login) { return ret; }
-    auto const current_term = state_.term;
-    state_.term = term; // quesce ios from older client
+    // Fence, don't admit: the old session's IO and HELO are refused from now on, and the new session's are refused too
+    // until its InternalLogin applies here and truncates above the watermark first (internal_login()). Switching
+    // state_.term here would let a client that re-logs in with the same token bind to this member and get a write
+    // above the watermark acked, which that truncation would then erase.
+    // A poll below the fence is a delayed one for an older login: it fences nothing new, and must not replace the
+    // newer fence's backstop with one that can never lift it.
+    if (term < fence_term_) return ret;
+    fence_term_ = term;
+    ret.fence_term = fence_term_;
     if (pending_login_timer_) { watchdog_->cancel(*pending_login_timer_); }
     lk.unlock();
-    auto timer_id = watchdog_->add_oneshot(2 * LoginWaitTime, [this, current_term, term]() {
+    auto timer_id = watchdog_->add_oneshot(2 * LoginWaitTime, [this, term]() {
         std::lock_guard< std::mutex > g{mu_};
-        if (state_.term == term) {
+        // The backstop: no InternalLogin at this term applied here in time, so lift the fence back to the session.
+        if (fence_term_ == term && state_.term < term) {
             LOGWARN("do_get_rs_commit_lsn: login quiesce timeout -- no InternalLogin committed");
-            state_.term = current_term; // restore the term to the previous value
+            fence_term_ = state_.term;
         }
     });
     lk.lock();
@@ -314,8 +348,78 @@ result< lsn_pair > RaftReplica::do_get_rs_commit_lsn(uint64_t term, bool is_logi
     return ret;
 }
 
-result< std::vector< JournalSlot > > RaftReplica::srv_fetch_data(std::vector< int64_t > const& lsns) {
-    return do_fetch(lsns);
+bool RaftReplica::srv_has_partition(volume_id_t const& partition_id) const {
+    auto p = lock_registry(registry_mgr_)
+                 ->get< partition_peers_list_t >(registry_key(partition_info_key_prefix, partition_id));
+    return p && !p->empty();
+}
+
+result< poll_reply > RaftReplica::srv_get_rs_commit_lsn(peer_ctx const& ctx, bool is_login) {
+    if (!srv_has_partition(ctx.partition_id))
+        return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    return do_get_rs_commit_lsn(ctx.session_term, is_login);
+}
+
+result< fetch_result > RaftReplica::srv_fetch_data(peer_ctx const& ctx, std::vector< lsn_range > const& ranges,
+                                                   uint64_t data_budget) {
+    if (!srv_has_partition(ctx.partition_id))
+        return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    return do_fetch(ranges, data_budget);
+}
+
+namespace {
+// Ascending dLSNs -> the fewest inclusive ranges covering exactly them.
+std::vector< lsn_range > to_ranges(std::vector< int64_t > const& lsns) {
+    std::vector< lsn_range > out;
+    for (auto lsn : lsns) {
+        if (!out.empty() && out.back().hi + 1 == lsn)
+            out.back().hi = lsn;
+        else
+            out.push_back({lsn, lsn});
+    }
+    return out;
+}
+} // namespace
+
+result< std::vector< JournalSlot > > RaftReplica::fetch_from(craft_peer& peer, boost::uuids::uuid const& partition_uuid,
+                                                             uint64_t term, std::vector< int64_t > const& lsns) {
+    std::vector< JournalSlot > slots;
+    if (lsns.empty()) return slots;
+    // No RAFT term in the model: leader_raft_term stays 0, which the reference server accepts.
+    peer_ctx const ctx{partition_uuid, 0, term};
+    auto r = sisl::async::sync_get(
+        peer::fetch_all(peer, ctx, to_ranges(lsns), 0 /* the responder's bound */, [&](fetch_result& chunk) {
+            for (auto& s : chunk.slots) {
+                // A slot may borrow from the reply buffer: keep its bytes before the next reply replaces it.
+                if (!s.owned_data && s.data.size > 0) {
+                    s.owned_data = std::make_shared< std::vector< uint8_t > >();
+                    for (auto const& iov : s.data.iovs) {
+                        auto const* p = static_cast< uint8_t const* >(iov.iov_base);
+                        s.owned_data->insert(s.owned_data->end(), p, p + iov.iov_len);
+                    }
+                    s.data.iovs = {iovec{s.owned_data->data(), s.owned_data->size()}};
+                }
+                slots.push_back(std::move(s));
+            }
+        }));
+    if (!r) return std::unexpected(r.error());
+    // Reclaimed is not absent: a slot this peer reclaimed would be omitted from its reply, and resolution would count
+    // that as evidence the peer lacks it (a wrong Empty verdict). If its floor reaches into what was asked, the peer
+    // gives no answer about those slots: treat it as not responding.
+    if (r->reclaimed_below >= 0 && !lsns.empty() && r->reclaimed_below >= lsns.front())
+        return std::unexpected(make_error_condition(craft_error::RECLAIMED));
+    // Provenance: the responder may have missed a login that dropped some of its slots, and the dLSN may have been
+    // reused since. Such a slot is not held as far as this member is concerned.
+    {
+        std::lock_guard< std::mutex > g{mu_};
+        auto const before = slots.size();
+        std::erase_if(
+            slots, [&](JournalSlot const& s) { return peer::dropped_by_a_later_login(state_.logins, s.lsn, s.term); });
+        if (slots.size() != before)
+            LOGWARN("fetch_from[partition={}]: ignored {} slot(s) a later login dropped (responder session_term={})",
+                    boost::uuids::to_string(partition_uuid), before - slots.size(), r->session_term);
+    }
+    return slots;
 }
 
 // ── peer comm hooks (driven by raft) ──
@@ -328,7 +432,7 @@ MemCraftReplica::MemJournalSlot RaftReplica::to_mem_journal_slot(JournalSlot con
         bytes = take_payload(j.data);
     }
     return MemCraftReplica::MemJournalSlot{
-        .term = term,
+        .term = j.term != 0 ? j.term : term, // keep the session the slot was written in (0: a peer that sent none)
         .lba = j.lba,
         .len = j.len,
         .all_zeros = j.all_zeros,
@@ -373,7 +477,7 @@ std::pair< std::vector< int64_t >, int64_t > RaftReplica::resolve_and_apply(boos
     std::vector< std::vector< JournalSlot > > all_responses;
     for (auto const& peer : peers) {
         if (peer.id == ep_.id) { continue; }
-        if (auto r = sisl::async::sync_get(peer.peer_client->fetch_data(missing_lsns)); r) {
+        if (auto r = fetch_from(*peer.peer_client, partition_uuid, term, missing_lsns); r) {
             all_responses.emplace_back(std::move(r.value()));
         } else {
             LOGWARN("resolve_and_apply[partition={}]: fetch_data to peer {} failed/unreachable, error: {}",
@@ -488,13 +592,14 @@ result< LoginResult > RaftReplica::apply_login(std::array< uint8_t, 16 > const& 
              boost::uuids::to_string(partition_uuid), members.size());
     for (auto const& m : members) {
         if (m.id == ep_.id) { continue; }
-        if (auto r = sisl::async::sync_get(
-                m.peer_client->get_rs_commit_lsn(term /* send proposed term */, true /* is_login */));
-            r) {
-            LOGDEBUG("apply_login[partition={}]: peer {} reported commit_lsn={} last_append_lsn={}",
-                     boost::uuids::to_string(partition_uuid), boost::uuids::to_string(m.id), r->commit_lsn,
-                     r->last_append_lsn);
-            peer_resp.emplace_back(r.value());
+        // The login poll carries the proposed term: the peer fences at it. No RAFT term in the model (0).
+        if (auto p = sisl::async::sync_get(
+                m.peer_client->get_rs_commit_lsn(peer_ctx{partition_uuid, 0, term}, true /* is_login */));
+            p) {
+            LOGDEBUG("apply_login[partition={}]: peer {} reported commit_lsn={} last_append_lsn={} session_term={}",
+                     boost::uuids::to_string(partition_uuid), boost::uuids::to_string(m.id), p->lsns.commit_lsn,
+                     p->lsns.last_append_lsn, p->session_term);
+            peer_resp.emplace_back(p->lsns);
         } else {
             LOGWARN("apply_login[partition={}]: peer {} did not respond to GetRSCommitLSN",
                     boost::uuids::to_string(partition_uuid), boost::uuids::to_string(m.id));
@@ -567,6 +672,18 @@ result< void > RaftReplica::srv_create_partition(std::array< uint8_t, 16 > const
         LOGINFO("Partition {} exists! Returning ok", boost::uuids::to_string(partition_uuid));
         return {};
     }
+    // One partition per replica: the state (session, watermarks, applied_raft_idx) is per replica, and RAFT log indexes
+    // are per group, so a second group's entries 1..n would be skipped as already applied after the first group's.
+    {
+        auto const prefix = partition_info_key_prefix + "_";
+        for (auto const& [key, peers] : reg->get_prefix< partition_peers_list_t >(prefix)) {
+            if (!peers || peers->empty()) continue;
+            LOGERROR("srv_create_partition[partition={}]: this replica already fronts partition {}; the model supports "
+                     "one partition per replica",
+                     boost::uuids::to_string(partition_uuid), key.substr(prefix.size()));
+            return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+        }
+    }
     LOGINFO("srv_create_partition[partition={}]: creating with {} member(s)", boost::uuids::to_string(partition_uuid),
             members.size());
 
@@ -611,7 +728,7 @@ void RaftReplica::apply_sync(boost::uuids::uuid const& partition_uuid, SyncRSCom
         if (missing.empty()) break;
         if (peer.id == ep_.id) continue; // don't ask self
 
-        auto r = sisl::async::sync_get(peer.peer_client->fetch_data(missing));
+        auto r = fetch_from(*peer.peer_client, partition_uuid, term, missing);
         if (!r) continue; // unreachable, try next peer
 
         std::erase_if(missing, [&](int64_t lsn) {
@@ -641,21 +758,29 @@ void RaftReplica::apply_sync(boost::uuids::uuid const& partition_uuid, SyncRSCom
 
 session_info RaftReplica::srv_session_info(std::array< uint8_t, 16 > const&) const {
     std::lock_guard< std::mutex > g{mu_};
-    return {state_.term, state_.client_token};
+    return {state_.term, state_.client_token, state_.term < fence_term_};
 }
 
 void RaftReplica::internal_login(InternalLoginMsg m) {
     {
         std::lock_guard< std::mutex > g{mu_};
+        // Truncate BEFORE the new session is admitted, under the same lock: IO checks the term under mu_, so no
+        // new-session write can land above the watermark and then be deleted by this truncation. A known watermark of
+        // -1 is a real one (the login dropped every slot); only an unknown one (an entry logged before the field
+        // existed) truncates nothing.
+        if (m.watermark_known) truncate_above_locked(m.rs_commit_lsn);
         state_.client_token = m.client_token;
         state_.term = m.term;
+        fence_term_ = std::max(fence_term_, m.term);
+        if (m.watermark_known) state_.logins[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
         on_state_changed();
-        if (pending_login_timer_) {
+        // The backstop is no longer needed only once this login reaches the fence: an older one applying while a newer
+        // poll fences leaves that poll's timer to lift the fence should its login never commit.
+        if (pending_login_timer_ && state_.term == fence_term_) {
             watchdog_->cancel(*pending_login_timer_);
             pending_login_timer_.reset();
         }
     }
-    if (m.rs_commit_lsn >= 0) { cold_truncate_above(m.rs_commit_lsn); }
     {
         std::lock_guard< std::mutex > lk(login_mu_);
         login_done_ = true;
