@@ -328,7 +328,10 @@ poll_reply RaftReplica::do_get_rs_commit_lsn(uint64_t term, bool is_login) {
     // until its InternalLogin applies here and truncates above the watermark first (internal_login()). Switching
     // state_.term here would let a client that re-logs in with the same token bind to this member and get a write
     // above the watermark acked, which that truncation would then erase.
-    fence_term_ = std::max(fence_term_, term);
+    // A poll below the fence is a delayed one for an older login: it fences nothing new, and must not replace the
+    // newer fence's backstop with one that can never lift it.
+    if (term < fence_term_) return ret;
+    fence_term_ = term;
     ret.fence_term = fence_term_;
     if (pending_login_timer_) { watchdog_->cancel(*pending_login_timer_); }
     lk.unlock();
@@ -771,7 +774,9 @@ void RaftReplica::internal_login(InternalLoginMsg m) {
         fence_term_ = std::max(fence_term_, m.term);
         if (m.watermark_known) state_.logins[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
         on_state_changed();
-        if (pending_login_timer_) {
+        // The backstop is no longer needed only once this login reaches the fence: an older one applying while a newer
+        // poll fences leaves that poll's timer to lift the fence should its login never commit.
+        if (pending_login_timer_ && state_.term == fence_term_) {
             watchdog_->cancel(*pending_login_timer_);
             pending_login_timer_.reset();
         }

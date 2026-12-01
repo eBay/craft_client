@@ -599,6 +599,29 @@ TEST(CraftRaftReplica, ThePollFencesWithoutAdmittingTheNewSession) {
     EXPECT_EQ(zero_write(*r, 1, 2).error(), stale_term());
 }
 
+// The backstop lifts a fence whose login never commits, and neither a delayed lower-term poll nor an older login's
+// apply takes it away from the newer fence.
+TEST(CraftRaftReplica, ANewerFenceKeepsItsBackstop) {
+    auto reg = std::make_shared< craft::registry_manager >();
+    auto r = raft_replica(reg, boost::uuids::random_generator()());
+    craft::RaftReplicaProbe::apply_login(*r, {.client_token = 9, .term = 1, .rs_commit_lsn = -1});
+
+    (void)craft::RaftReplicaProbe::poll(*r, 3);
+    auto const late = craft::RaftReplicaProbe::poll(*r, 2); // a delayed poll for an older login
+    EXPECT_EQ(late.fence_term, 3u);
+    craft::RaftReplicaProbe::apply_login(*r, {.client_token = 9, .term = 2, .rs_commit_lsn = -1}); // older, applies
+    EXPECT_TRUE(r->srv_session_info({}).fenced) << "term 2 is still below the term-3 fence";
+
+    // Login 3 never commits: the term-3 backstop (2 x LoginWaitTime, 4 s) lifts the fence back to session 2.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (r->srv_session_info({}).fenced && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    auto const info = r->srv_session_info({});
+    EXPECT_FALSE(info.fenced);
+    EXPECT_EQ(info.term, 2u);
+    EXPECT_TRUE(zero_write(*r, 2, 0).has_value());
+}
+
 // The login history is persisted with the rest of the state: a restart's log replay skips the InternalLogins applied
 // before it, so it couldn't rebuild it, and an empty history would accept a stale copy from a member that missed a
 // login.
