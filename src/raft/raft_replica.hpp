@@ -33,6 +33,7 @@ namespace craft {
 struct session_info {
     uint64_t term;
     uint64_t client_token;
+    bool fenced{false}; // a login poll fenced this session and its InternalLogin hasn't applied here: bind nothing
 };
 
 class registry_manager;
@@ -75,6 +76,7 @@ public:
     session_info srv_session_info(std::array< uint8_t, 16 > const& partition_id) const;
 
 private:
+    friend struct RaftReplicaProbe; // test seam (test_tcp.cpp): drives the poll and InternalLogin without a RAFT group
     poll_reply do_get_rs_commit_lsn(uint64_t term, bool is_login);
     // Fetch every slot in `lsns` from `peer`, one bounded reply at a time; each slot owns its bytes.
     result< std::vector< JournalSlot > > fetch_from(craft_peer& peer, boost::uuids::uuid const& partition_uuid,
@@ -108,11 +110,6 @@ private:
     class RaftCommitWorker;
     std::unique_ptr< RaftCommitWorker > commit_worker_;
     std::optional< Watchdog::TimerId > pending_login_timer_;
-    // Every committed login, term -> its watermark (rs_commit_lsn), guarded by mu_. A fetched slot written at session
-    // term s was dropped by the first login after s if that login's watermark is below it: such a copy (from a member
-    // that missed the login) must never fill a dLSN the next session reused. In memory only: after a restart the
-    // history is empty and fetched slots are accepted as before.
-    std::map< uint64_t, int64_t > logins_; // see peer::dropped_by_a_later_login
     std::weak_ptr< registry_manager > registry_mgr_;
     std::shared_ptr< raft_service > raft_service_;
 };

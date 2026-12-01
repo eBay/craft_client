@@ -267,6 +267,28 @@ TEST(PeerCodec, BadFetchRepliesAreRefused) {
     EXPECT_EQ(decode(flat).error(), peer::decode_error::malformed) << "more than k_fetch_max_slots";
 }
 
+// A descriptor whose kind and bytes disagree: both Empty and a zero write, or a data slot with no bytes.
+TEST(PeerCodec, ASlotWhoseKindAndBytesDisagreeIsRefused) {
+    fetch_result z;
+    JournalSlot s;
+    s.lsn = 4;
+    s.all_zeros = true;
+    s.len = 1;
+    z.slots.push_back(s);
+    auto f = flatten(peer::encode_fetch_data_rsp(z));
+    std::size_t const desc0 = sizeof(wire::fetch_data_rsp);
+    f[desc0 + offsetof(wire::fetch_slot_desc, is_empty)] = 1;
+    EXPECT_EQ(decode(f).error(), peer::decode_error::malformed) << "Empty and a zero write at once";
+
+    fetch_result d;
+    JournalSlot nodata;
+    nodata.lsn = 4;
+    nodata.len = 1; // a data slot, but no bytes
+    d.slots.push_back(nodata);
+    f = flatten(peer::encode_fetch_data_rsp(d));
+    EXPECT_EQ(decode(f).error(), peer::decode_error::malformed) << "a data slot without its bytes";
+}
+
 TEST(PeerCodec, RangesFromNext) {
     std::vector< lsn_range > const r{{0, 9}, {20, 29}, {40, 49}};
     EXPECT_EQ(peer::ranges_from(r, 5), (std::vector< lsn_range >{{5, 9}, {20, 29}, {40, 49}}));

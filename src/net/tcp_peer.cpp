@@ -88,9 +88,10 @@ async_result< fetch_result > CraftTcpPeer::fetch_data(peer_ctx const& ctx, std::
                                                       uint64_t max_bytes) {
     // Never ask for more than this connection can parse.
     uint64_t const want = (max_bytes == 0 || max_bytes > max_tx_) ? max_tx_ : max_bytes;
-    // The request body must fit the responder's max_tx too: send as many ranges as fit, and continue at the first
-    // range not sent when the reply covers everything sent.
-    std::size_t const fit = std::max< std::size_t >(1, max_tx_ / (2 * sizeof(int64_t)));
+    // The request must fit the responder's max_tx and its range limit too: send as many ranges as fit, and continue
+    // at the first range not sent when the reply covers everything sent.
+    std::size_t const body = max_tx_ > sizeof(wire::fetch_data_req) ? max_tx_ - sizeof(wire::fetch_data_req) : 0;
+    std::size_t const fit = std::clamp< std::size_t >(body / (2 * sizeof(int64_t)), 1, wire::k_fetch_max_ranges);
     std::optional< int64_t > unsent_lo;
     if (ranges.size() > fit) {
         unsent_lo = ranges[fit].lo;

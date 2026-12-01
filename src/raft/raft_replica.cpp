@@ -320,20 +320,24 @@ RaftReplica::~RaftReplica() = default;
 
 poll_reply RaftReplica::do_get_rs_commit_lsn(uint64_t term, bool is_login) {
     std::unique_lock< std::mutex > lk{mu_};
-    // The model fences by switching its session term to the login's (no separate fence_term): report the session term
-    // the poll found, and the term it is fenced at now.
-    auto ret = poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term, state_.term, -1, false};
+    // Report the session term the poll found, and the term it is fenced at now.
+    auto ret = poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term,
+                          std::max(state_.term, fence_term_), -1, false};
     if (!is_login) { return ret; }
-    ret.fence_term = term;
-    auto const current_term = state_.term;
-    state_.term = term; // quesce ios from older client
+    // Fence, don't admit: the old session's IO and HELO are refused from now on, and the new session's are refused too
+    // until its InternalLogin applies here and truncates above the watermark first (internal_login()). Switching
+    // state_.term here would let a client that re-logs in with the same token bind to this member and get a write
+    // above the watermark acked, which that truncation would then erase.
+    fence_term_ = std::max(fence_term_, term);
+    ret.fence_term = fence_term_;
     if (pending_login_timer_) { watchdog_->cancel(*pending_login_timer_); }
     lk.unlock();
-    auto timer_id = watchdog_->add_oneshot(2 * LoginWaitTime, [this, current_term, term]() {
+    auto timer_id = watchdog_->add_oneshot(2 * LoginWaitTime, [this, term]() {
         std::lock_guard< std::mutex > g{mu_};
-        if (state_.term == term) {
+        // The backstop: no InternalLogin at this term applied here in time, so lift the fence back to the session.
+        if (fence_term_ == term && state_.term < term) {
             LOGWARN("do_get_rs_commit_lsn: login quiesce timeout -- no InternalLogin committed");
-            state_.term = current_term; // restore the term to the previous value
+            fence_term_ = state_.term;
         }
     });
     lk.lock();
@@ -406,8 +410,8 @@ result< std::vector< JournalSlot > > RaftReplica::fetch_from(craft_peer& peer, b
     {
         std::lock_guard< std::mutex > g{mu_};
         auto const before = slots.size();
-        std::erase_if(slots,
-                      [&](JournalSlot const& s) { return peer::dropped_by_a_later_login(logins_, s.lsn, s.term); });
+        std::erase_if(
+            slots, [&](JournalSlot const& s) { return peer::dropped_by_a_later_login(state_.logins, s.lsn, s.term); });
         if (slots.size() != before)
             LOGWARN("fetch_from[partition={}]: ignored {} slot(s) a later login dropped (responder session_term={})",
                     boost::uuids::to_string(partition_uuid), before - slots.size(), r->session_term);
@@ -665,6 +669,18 @@ result< void > RaftReplica::srv_create_partition(std::array< uint8_t, 16 > const
         LOGINFO("Partition {} exists! Returning ok", boost::uuids::to_string(partition_uuid));
         return {};
     }
+    // One partition per replica: the state (session, watermarks, applied_raft_idx) is per replica, and RAFT log indexes
+    // are per group, so a second group's entries 1..n would be skipped as already applied after the first group's.
+    {
+        auto const prefix = partition_info_key_prefix + "_";
+        for (auto const& [key, peers] : reg->get_prefix< partition_peers_list_t >(prefix)) {
+            if (!peers || peers->empty()) continue;
+            LOGERROR("srv_create_partition[partition={}]: this replica already fronts partition {}; the model supports "
+                     "one partition per replica",
+                     boost::uuids::to_string(partition_uuid), key.substr(prefix.size()));
+            return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+        }
+    }
     LOGINFO("srv_create_partition[partition={}]: creating with {} member(s)", boost::uuids::to_string(partition_uuid),
             members.size());
 
@@ -739,7 +755,7 @@ void RaftReplica::apply_sync(boost::uuids::uuid const& partition_uuid, SyncRSCom
 
 session_info RaftReplica::srv_session_info(std::array< uint8_t, 16 > const&) const {
     std::lock_guard< std::mutex > g{mu_};
-    return {state_.term, state_.client_token};
+    return {state_.term, state_.client_token, state_.term < fence_term_};
 }
 
 void RaftReplica::internal_login(InternalLoginMsg m) {
@@ -752,7 +768,8 @@ void RaftReplica::internal_login(InternalLoginMsg m) {
         if (m.watermark_known) truncate_above_locked(m.rs_commit_lsn);
         state_.client_token = m.client_token;
         state_.term = m.term;
-        if (m.watermark_known) logins_[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
+        fence_term_ = std::max(fence_term_, m.term);
+        if (m.watermark_known) state_.logins[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
         on_state_changed();
         if (pending_login_timer_) {
             watchdog_->cancel(*pending_login_timer_);

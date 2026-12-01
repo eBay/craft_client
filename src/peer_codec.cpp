@@ -200,6 +200,10 @@ std::expected< fetch_result, decode_error > decode_fetch_data_rsp(sisl::io_blob 
         if (!r.slots.empty() && d.lsn <= r.slots.back().lsn) return std::unexpected(decode_error::malformed);
         if ((d.is_empty || d.all_zeros) && (d.byte_len != 0 || d.csum_count != 0))
             return std::unexpected(decode_error::malformed);
+        // At most one kind, and a data slot carries its bytes: one without them would install len blocks of nothing.
+        if (d.is_empty && d.all_zeros) return std::unexpected(decode_error::malformed);
+        if (!d.is_empty && !d.all_zeros && d.len > 0 && d.byte_len == 0)
+            return std::unexpected(decode_error::malformed);
         if (d.csum_count != 0 && d.csum_count != d.len) return std::unexpected(decode_error::malformed);
         JournalSlot s;
         s.lsn = d.lsn;

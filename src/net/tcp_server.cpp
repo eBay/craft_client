@@ -189,7 +189,7 @@ void craft_tcp_server::on_helo(craft_conn& conn, wire::message const& req) {
             code = to_wire_status(result.error());
         }
     } else if (auto const current = replica_->srv_session_info(hr.volume_id);
-               hr.term != current.term || hr.client_token != current.client_token) {
+               current.fenced || hr.term != current.term || hr.client_token != current.client_token) {
         // Raft is enabled, Fence: HELO must present the term + token of the session the replica already knows about.
         // Only binds this connection if it matches.
         LOGWARN("craft_srv HELO [rid:{}]: FENCED -- presented term={} token={}, current term={} token={}",

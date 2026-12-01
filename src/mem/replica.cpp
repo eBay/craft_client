@@ -101,7 +101,7 @@ async_status MemCraftReplica::logout(client_hdr hdr) {
     if (net_ && !is_up()) co_return fail(craft_error::REPLICA_DOWN);
     {
         std::lock_guard< std::mutex > g{mu_};
-        if (hdr.term != state_.term) co_return fail(craft_error::STALE_TERM);
+        if (!session_current_locked(hdr.term)) co_return fail(craft_error::STALE_TERM);
     }
     co_return net_ ? net_->run_logout(this, hdr.term) : ok();
 }
@@ -213,7 +213,7 @@ async_result< resolution_result > MemCraftReplica::request_resolution(::io_uring
     // Term-fenced like logout: a deposed client must not be able to void the successor's in-flight slots.
     {
         std::lock_guard< std::mutex > g{mu_};
-        if (hdr.term != state_.term) co_return fail(craft_error::STALE_TERM);
+        if (!session_current_locked(hdr.term)) co_return fail(craft_error::STALE_TERM);
     }
     co_return net_->run_resolution(this, hdr.term, upto);
 }
@@ -240,7 +240,7 @@ result< lsn_pair > MemCraftReplica::do_write(client_hdr hdr, int64_t dlsn, uint6
         return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) {
+    if (!session_current_locked(hdr.term)) {
         ++stale_term_writes_;
         return fail(craft_error::STALE_TERM);
     }
@@ -273,7 +273,7 @@ result< read_result > MemCraftReplica::do_read(client_hdr hdr, int64_t read_lsn,
     }
     if (dest.size < len) { return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); }
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     apply_up_to(hdr.commit_lsn);                           // piggybacked commit: advance the frontier opportunistically
     reads_served_.fetch_add(1, std::memory_order_relaxed); // test observability: witness read routing
     return read_result{read_range(read_lsn, addr, len, dest), lsn_pair{state_.commit_lsn, state_.last_append_lsn}};
@@ -282,7 +282,7 @@ result< read_result > MemCraftReplica::do_read(client_hdr hdr, int64_t read_lsn,
 result< lsn_pair > MemCraftReplica::do_keep_alive(client_hdr hdr) {
     std::lock_guard< std::mutex > g{mu_};
     // Term-fenced: a stale client must NOT reset the liveness watchdog (that would block failover).
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     keepalives_served_.fetch_add(1, std::memory_order_relaxed); // test observability: the client's liveness drive
     apply_up_to(hdr.commit_lsn);
     // watchdog reset + journal reclaim below min(hdr.all_committed_lsn, commit_lsn) are deferred seams.
@@ -305,7 +305,8 @@ status MemCraftReplica::do_truncate(int64_t lsn) {
 
 poll_reply MemCraftReplica::do_poll() {
     std::lock_guard< std::mutex > g{mu_};
-    return poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term, state_.term, -1, false};
+    return poll_reply{lsn_pair{state_.commit_lsn, state_.last_append_lsn}, state_.term,
+                      std::max(state_.term, fence_term_), -1, false};
 }
 
 fetch_result MemCraftReplica::do_fetch(std::vector< lsn_range > const& ranges, uint64_t data_budget) {
@@ -347,7 +348,7 @@ fetch_result MemCraftReplica::do_fetch(std::vector< lsn_range > const& ranges, u
 // (tombstoned, so a late arrival is rejected) and the frontier advances through them.
 result< resolution_result > MemCraftReplica::do_resolve_local(client_hdr hdr, int64_t upto) {
     std::lock_guard< std::mutex > g{mu_};
-    if (hdr.term != state_.term) return fail(craft_error::STALE_TERM);
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
     resolution_result out{upto, {}};
     for (int64_t d = state_.commit_lsn + 1; d <= upto; ++d) {
         auto it = journal_->find(d);
@@ -536,8 +537,8 @@ void MemCraftReplica::cold_apply_sync(int64_t rs_commit_lsn, uint64_t /*client_t
 }
 void MemCraftReplica::cold_fence(uint64_t term) {
     std::lock_guard< std::mutex > g{mu_};
-    state_.term = term; // old-session writes now fail STALE_TERM; the session itself is installed by cold_apply_login
-    on_state_changed();
+    // Old-session IO now fails STALE_TERM, and the new session isn't admitted until cold_apply_login installs it.
+    fence_term_ = std::max(fence_term_, term);
 }
 void MemCraftReplica::cold_apply_login(uint64_t client_token, uint64_t term) {
     std::lock_guard< std::mutex > g{mu_};

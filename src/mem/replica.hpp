@@ -63,6 +63,11 @@ struct CraftPartitionState {
     // re-applying an old InternalLogin would truncate writes committed after it, an old Sync would re-void reused
     // dLSNs. The reference model fronts one partition per replica, so one index suffices.
     int64_t applied_raft_idx{-1};
+    // Every committed login whose watermark is known, term -> rs_commit_lsn: a fetched slot written at session term s
+    // was dropped by the first login after s if that login's watermark is below it (peer::dropped_by_a_later_login).
+    // Persisted with the rest of the state: a restart's replay skips the InternalLogins applied before it, so it can't
+    // rebuild this, and an empty history would accept a stale copy from a member that missed a login.
+    std::map< uint64_t, int64_t > logins;
 };
 
 // A read-only snapshot of one replica's CRAFT state, for observability (the craft_ublk REST endpoint and
@@ -320,6 +325,13 @@ protected:
     std::shared_ptr< MemTransport > net_;
 
     CraftPartitionState state_;
+    // The login fence (guarded by mu_, in memory only): a login's poll raises it to the new session's term, and a
+    // session below it is refused (STALE_TERM) even while it is still state_.term. The poll fences without admitting:
+    // only the login's commit (InternalLogin, cold_apply_login) moves state_.term, after it truncated above the
+    // watermark, so no new-session write can land above the watermark before that truncation and be erased by it.
+    uint64_t fence_term_{0};
+    // The session `term` is admitted: it's the current one and no login poll has fenced it.
+    bool session_current_locked(uint64_t term) const { return term == state_.term && term >= fence_term_; }
     uint64_t stale_term_writes_{0}; // guarded by mu_; reported in stats()
     // shared_ptr for restart support using registry_manager.
     std::shared_ptr< journal_t > journal_; // dLSN -> slot (out-of-order arrival tolerated)
