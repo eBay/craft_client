@@ -61,6 +61,9 @@ struct JournalSlot {
     lba_t lba{0};
     lba_count_t len{0};
     sisl::sg_list data{}; // borrowed when returned by decode_fetch_data_rsp; see the buffer contract below
+    // One CRC16 per LBA of the data, as the responder's journal keeps them (empty: none sent; then `len` of them). A
+    // requester that indexes the slot needs them; a zero write or an Empty verdict has none.
+    std::vector< uint16_t > csums{};
     // The owning reference to `data`'s bytes, when the producer has one: a responder sets it so the bytes outlive its
     // journal lock while the reply is serialized; a requester that copies a reply out sets it to that copy.
     std::shared_ptr< std::vector< uint8_t > > owned_data{};
@@ -162,24 +165,28 @@ std::expected< fetch_request, decode_error > decode_fetch_data_req(std::span< ui
 struct fetch_data_rsp_encoded {
     std::vector< uint8_t > header;
     sisl::io_blob_list_t data_blobs; // per-slot iovs only, no header entry
+    std::vector< uint8_t > csums;    // the checksum section (owned), after the data
 
     // Returns a blob list valid as long as *this is alive and unmodified.
     sisl::io_blob_list_t blobs() const {
         sisl::io_blob_list_t out;
-        out.reserve(1 + data_blobs.size());
+        out.reserve(2 + data_blobs.size());
         out.emplace_back(const_cast< uint8_t* >(header.data()), static_cast< uint32_t >(header.size()), false);
         out.insert(out.end(), data_blobs.begin(), data_blobs.end());
+        if (!csums.empty())
+            out.emplace_back(const_cast< uint8_t* >(csums.data()), static_cast< uint32_t >(csums.size()), false);
         return out;
     }
     std::size_t size() const {
-        std::size_t n = header.size();
+        std::size_t n = header.size() + csums.size();
         for (auto const& b : data_blobs)
             n += b.size();
         return n;
     }
 };
 fetch_data_rsp_encoded encode_fetch_data_rsp(fetch_result const& r);
-// Refuses descriptors out of dLSN order, data that does not add up, or trailing bytes. Slots borrow from `blob`.
+// Refuses descriptors out of dLSN order, data or checksums that do not add up (csum_count must be 0 or len, and 0 for
+// a zero write or an Empty verdict), or trailing bytes. Slots' data borrow from `blob`; their csums are copied.
 std::expected< fetch_result, decode_error > decode_fetch_data_rsp(sisl::io_blob const& blob);
 
 // The ranges still to fetch after a reply that stopped at `next` (every dLSN below `next` was covered).

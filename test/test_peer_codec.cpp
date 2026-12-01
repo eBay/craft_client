@@ -16,6 +16,7 @@
 // The peer plane's wire v2 codec (include/craft/peer.hpp) and the caller's fetch loop (peer::fetch_all), with no
 // transport: round trips, every refusal, and paging through a fake responder.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -60,6 +61,7 @@ std::vector< uint8_t > flatten(peer::fetch_data_rsp_encoded const& e) {
     std::vector< uint8_t > out(e.header);
     for (auto const& b : e.data_blobs)
         out.insert(out.end(), b.cbytes(), b.cbytes() + b.size());
+    out.insert(out.end(), e.csums.begin(), e.csums.end());
     return out;
 }
 
@@ -184,6 +186,60 @@ TEST(PeerCodec, FetchReplyRoundTrips) {
     EXPECT_TRUE(d->slots[2].is_empty);
     EXPECT_EQ(d->slots[2].term, 6u);
     EXPECT_EQ(std::memcmp(d->slots[3].data.iovs[0].iov_base, b4.data(), 8192), 0);
+}
+
+// Per-LBA checksums ride the reply (in a section after the data), per slot and in order; a slot may send none.
+TEST(PeerCodec, ChecksumsRoundTrip) {
+    auto b1 = bytes(3 * 4096, 1);
+    auto b2 = bytes(4096, 7);
+    fetch_result r;
+    r.slots.push_back(data_slot(1, 5, b1));
+    r.slots[0].len = 3;
+    r.slots[0].csums = {0x1111, 0x2222, 0x3333};
+    r.slots.push_back(data_slot(2, 5, b2)); // none sent
+    r.slots.push_back(data_slot(3, 5, b2));
+    r.slots[2].csums = {0xBEEF};
+    auto const enc = peer::encode_fetch_data_rsp(r);
+    EXPECT_EQ(enc.csums.size(), 4 * sizeof(uint16_t));
+    EXPECT_EQ(enc.blobs().size(), 1u + 3u + 1u) << "header, three data slots, the checksum section";
+    auto flat = flatten(enc);
+    auto const d = decode(flat);
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(d->slots[0].csums, (std::vector< uint16_t >{0x1111, 0x2222, 0x3333}));
+    EXPECT_TRUE(d->slots[1].csums.empty());
+    EXPECT_EQ(d->slots[2].csums, (std::vector< uint16_t >{0xBEEF}));
+    EXPECT_EQ(std::memcmp(d->slots[2].data.iovs[0].iov_base, b2.data(), 4096), 0) << "data unaffected";
+}
+
+TEST(PeerCodec, BadChecksumsAreRefused) {
+    auto b = bytes(2 * 4096, 2);
+    auto enc_of = [](fetch_result const& r) { return flatten(peer::encode_fetch_data_rsp(r)); };
+    fetch_result r;
+    r.slots.push_back(data_slot(1, 1, b));
+    r.slots[0].len = 2;
+    r.slots[0].csums = {1}; // one CRC for two LBAs
+    auto f = enc_of(r);
+    EXPECT_EQ(decode(f).error(), peer::decode_error::malformed) << "csum_count must be 0 or len";
+
+    r.slots[0].csums = {1, 2};
+    f = enc_of(r);
+    f.pop_back();
+    EXPECT_EQ(decode(f).error(), peer::decode_error::truncated) << "checksum section cut short";
+
+    fetch_result z;
+    JournalSlot s;
+    s.lsn = 4;
+    s.all_zeros = true;
+    s.len = 1;
+    z.slots.push_back(s);
+    f = enc_of(z);
+    // a zero write claiming a checksum
+    std::size_t const desc0 = sizeof(wire::fetch_data_rsp);
+    uint32_t one = 1;
+    std::memcpy(f.data() + desc0 + offsetof(wire::fetch_slot_desc, csum_count), &one, sizeof(one));
+    f.push_back(0);
+    f.push_back(0);
+    EXPECT_EQ(decode(f).error(), peer::decode_error::malformed) << "no checksums on a zero write or an Empty verdict";
 }
 
 TEST(PeerCodec, BadFetchRepliesAreRefused) {

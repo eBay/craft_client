@@ -434,11 +434,13 @@ void craft_tcp_server::on_fetch_data(craft_conn& conn, wire::message const& req)
         }
     }
 
-    // Op header first, then the body: the descriptors, then each data slot's bytes.
+    // Op header first, then the body: the descriptors, each data slot's bytes, then the checksum section. The reference
+    // model keeps no per-LBA checksums, so it sends none (csum_count 0); a BM sends its journal's CRC16s.
     auto const enc = peer::encode_fetch_data_rsp(result);
     std::vector< uint8_t > body(enc.header.begin() + sizeof(wire::fetch_data_rsp), enc.header.end());
     for (auto const& b : enc.data_blobs)
         body.insert(body.end(), b.cbytes(), b.cbytes() + b.size());
+    body.insert(body.end(), enc.csums.begin(), enc.csums.end());
     LOGDEBUG("craft_srv FETCH_DATA [rid:{}] ranges={} status={} returned={} next={}", req.hdr.request_id,
              fr ? fr->ranges.size() : 0, static_cast< int >(code), result.slots.size(), result.next);
 

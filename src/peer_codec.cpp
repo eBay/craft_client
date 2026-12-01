@@ -164,6 +164,9 @@ fetch_data_rsp_encoded encode_fetch_data_rsp(fetch_result const& r) {
         d.is_empty = s.is_empty ? 1 : 0;
         d.all_zeros = s.all_zeros ? 1 : 0;
         if (!s.is_empty && !s.all_zeros) {
+            d.csum_count = static_cast< uint32_t >(s.csums.size());
+            for (auto c : s.csums)
+                append_pod(enc.csums, c);
             for (auto const& iov : s.data.iovs) {
                 d.byte_len += iov.iov_len;
                 enc.data_blobs.emplace_back(static_cast< uint8_t* >(iov.iov_base), static_cast< uint32_t >(iov.iov_len),
@@ -195,7 +198,9 @@ std::expected< fetch_result, decode_error > decode_fetch_data_rsp(sisl::io_blob 
     for (uint32_t i = 0; i < h.slot_count; ++i) {
         auto const d = get< wire::fetch_slot_desc >(base + desc_off + i * sizeof(wire::fetch_slot_desc));
         if (!r.slots.empty() && d.lsn <= r.slots.back().lsn) return std::unexpected(decode_error::malformed);
-        if ((d.is_empty || d.all_zeros) && d.byte_len != 0) return std::unexpected(decode_error::malformed);
+        if ((d.is_empty || d.all_zeros) && (d.byte_len != 0 || d.csum_count != 0))
+            return std::unexpected(decode_error::malformed);
+        if (d.csum_count != 0 && d.csum_count != d.len) return std::unexpected(decode_error::malformed);
         JournalSlot s;
         s.lsn = d.lsn;
         s.term = d.term;
@@ -211,6 +216,16 @@ std::expected< fetch_result, decode_error > decode_fetch_data_rsp(sisl::io_blob 
             data_off += static_cast< std::size_t >(d.byte_len);
         }
         r.slots.push_back(std::move(s));
+    }
+    // The checksum section, in descriptor order.
+    for (uint32_t i = 0; i < h.slot_count; ++i) {
+        auto const d = get< wire::fetch_slot_desc >(base + desc_off + i * sizeof(wire::fetch_slot_desc));
+        auto const bytes = static_cast< std::size_t >(d.csum_count) * sizeof(uint16_t);
+        if (bytes > total - data_off) return std::unexpected(decode_error::truncated);
+        auto& cs = r.slots[i].csums;
+        cs.resize(d.csum_count);
+        std::memcpy(cs.data(), base + data_off, bytes);
+        data_off += bytes;
     }
     if (data_off != total) return std::unexpected(decode_error::malformed); // trailing bytes
     return r;

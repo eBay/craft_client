@@ -284,14 +284,14 @@ constexpr uint32_t k_fetch_max_ranges = 4096;
 constexpr uint32_t k_fetch_max_slots = 1024;
 
 struct fetch_slot_desc {
-    int64_t lsn;   // which dLSN this is
-    uint64_t term; // the session term it was written at (a requester rejects one a later login dropped)
-    uint64_t lba;  // where it writes to
-    uint32_t len;  // how many blocks
-    uint32_t reserved0;
-    uint64_t byte_len; // data bytes that follow for this slot (0 for empty / all_zeros)
-    uint8_t is_empty;  // Empty verdict? (no data follows)
-    uint8_t all_zeros; // zero write? (no data follows)
+    int64_t lsn;         // which dLSN this is
+    uint64_t term;       // the session term it was written at (a requester rejects one a later login dropped)
+    uint64_t lba;        // where it writes to
+    uint32_t len;        // how many blocks
+    uint32_t csum_count; // per-LBA CRC16s in the checksum section: 0 (none sent) or `len`; always 0 for empty / zeros
+    uint64_t byte_len;   // data bytes that follow for this slot (0 for empty / all_zeros)
+    uint8_t is_empty;    // Empty verdict? (no data follows)
+    uint8_t all_zeros;   // zero write? (no data follows)
     uint8_t reserved[6];
 };
 struct fetch_data_rsp {
@@ -301,12 +301,15 @@ struct fetch_data_rsp {
     uint32_t slot_count;     // how many fetch_slot_desc entries open the body
     uint32_t reserved;
 };
-// body: slot_count x fetch_slot_desc in ascending dLSN order, THEN each data-bearing slot's bytes in the same order.
+// body: slot_count x fetch_slot_desc in ascending dLSN order, THEN each data-bearing slot's bytes in the same order,
+// THEN the checksum section: each slot's csum_count x uint16 (one CRC16 per LBA, as the journal keeps them), same
+// order.
 
-// A fetch reply's body is at most max_tx of slot data plus k_fetch_max_slots descriptors, so the requester parses
+// A fetch reply's body is at most max_tx of slot data plus k_fetch_max_slots descriptors plus the checksums (2 bytes
+// per LBA of at least 512 bytes: max_tx / 256), so the requester parses
 // it with this bound, not max_tx.
 constexpr uint32_t fetch_reply_parse_bound(uint32_t max_tx) noexcept {
-    return max_tx + k_fetch_max_slots * static_cast< uint32_t >(sizeof(fetch_slot_desc));
+    return max_tx + k_fetch_max_slots * static_cast< uint32_t >(sizeof(fetch_slot_desc)) + max_tx / 256;
 }
 
 // AUTH layouts are independent of the wire version; a new scheme is a new auth_start_req::version.

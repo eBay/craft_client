@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     worth: `fetch_result{slots, next, reclaimed_below, session_term}`. Continue from `next`, or use the new
     `craft::peer::fetch_all`.
   - `JournalSlot` gains `term` (the session term the slot was written at; on the wire per slot).
+  - `JournalSlot` gains `csums` (one CRC16 per LBA): a data slot may carry them (`fetch_slot_desc.csum_count`, a
+    checksum section after the data). HomeBlocks needs them to index a fetched slot.
   - New status `reclaimed` (11) / `craft_error::RECLAIMED`.
 - **One codec.** `craft::peer::encode_*` / `decode_*` now produce exactly the TCP payload (op header, then body) from
   the `wire.hpp` layouts; the private duplicate layouts are gone. Decoding refuses a wrong version, bad ranges,

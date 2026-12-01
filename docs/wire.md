@@ -514,19 +514,23 @@ nothing at or below it; -1: nothing reclaimed), `snapshot_receiving`.
 **FETCH_DATA** (19/20). Request: `peer_req_hdr`, `range_count`, `max_bytes`; body: `range_count` inclusive
 `[lo, hi]` dLSN pairs, ascending and non-overlapping, at most `k_fetch_max_ranges` (4096). Reply header (32 bytes):
 `session_term`, `next`, `reclaimed_below`, `slot_count`; body: `slot_count` descriptors (48 bytes: `lsn`, `term`,
-`lba`, `len`, `byte_len`, `is_empty`, `all_zeros`) in ascending dLSN order, then each data slot's bytes in the same
-order. A held slot comes back as data, a zero write (`all_zeros`) or an Empty verdict (`is_empty`); a slot not held
+`lba`, `len`, `csum_count`, `byte_len`, `is_empty`, `all_zeros`) in ascending dLSN order, then each data slot's bytes
+in the same order, then the checksum section. A held slot comes back as data, a zero write (`all_zeros`) or an Empty verdict (`is_empty`); a slot not held
 is omitted.
 
 - **Bounded replies.** A reply carries at most `min(max_bytes, max_tx)` of slot data (0 asks for `max_tx`) and at
   most `k_fetch_max_slots` (1024) descriptors, but always at least one slot. `next` is the first requested dLSN it
   did not cover (-1: everything); the requester asks again for the ranges from `next` on (`peer::fetch_all` does).
-  A requester parses a reply with `fetch_reply_parse_bound(max_tx)` (`max_tx` plus the descriptors).
+  A requester parses a reply with `fetch_reply_parse_bound(max_tx)` (`max_tx` plus the descriptors and checksums).
 - **Reclaimed is not absent.** `reclaimed_below` says the responder reclaimed every slot at or below it, so a slot
   missing below it was not "never held" and is no evidence for an Empty verdict. `reclaimed` (status 11) answers a
   request whose every range is below the floor.
 - **Per-slot term.** Each descriptor carries the session term the slot was written at, so a requester can reject a
   slot a later login dropped.
+- **Per-LBA checksums.** A data slot may carry one CRC16 per LBA (`csum_count` = `len`), as the journal keeps them, in
+  a checksum section after all the data, in descriptor order. A requester that indexes the slot needs them (HomeBlocks
+  fails a commit whose slot has fewer checksums than blocks). `csum_count` 0 means none sent; a zero write or an
+  Empty verdict never has any. The reference model keeps no checksums and sends none.
 
 Peer connections are not authenticated yet; a replica serving them on its CRAFT port must not apply the AUTH
 ordering rule to them until they have a credential model.

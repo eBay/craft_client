@@ -23,6 +23,10 @@ protocol is defined here: one opcode space and one framing for both planes, and 
   so a member down for minutes can catch up (each reply fits `max_tx`). `peer::fetch_all` is the caller's loop.
 - **Fences.** Partition id and RAFT term on every request; the responder's session term on every reply, and the
   session term each slot was written at.
+- **Checksums.** A data slot carries one CRC16 per LBA, so a requester can index what it fetched.
+- **Who calls what.** The leader calls GetRSCommitLSN and FetchData before it proposes (login's poll and
+  pre-resolution); a member calls FetchData to catch up while applying a SyncRSCommitLSN. Truncation is not a peer
+  call: each member truncates its own journal above the login's watermark when the InternalLogin commits.
 - **Reclaimed is not absent.** `reclaimed_below` / status `reclaimed`, so a reclaimed slot is never miscounted as
   evidence that nobody holds it.
 - **One codec.** `craft::peer::encode_*` / `decode_*` produce exactly the TCP payload, so a BM can carry the same
