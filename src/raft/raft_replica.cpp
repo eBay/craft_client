@@ -408,6 +408,19 @@ result< std::vector< JournalSlot > > RaftReplica::fetch_from(craft_peer& peer, b
     // gives no answer about those slots: treat it as not responding.
     if (r->reclaimed_below >= 0 && !lsns.empty() && r->reclaimed_below >= lsns.front())
         return std::unexpected(make_error_condition(craft_error::RECLAIMED));
+    // A data slot carries exactly its len blocks: a read indexes into the bytes a page at a time, so a short payload
+    // would read past it. A reply that doesn't add up is no answer (not evidence the peer lacks the slot, which could
+    // make a wrong Empty verdict).
+    for (auto const& s : slots) {
+        if (s.is_empty || s.all_zeros) continue;
+        auto const want = static_cast< uint64_t >(s.len) * page_size_;
+        auto const got = s.owned_data ? s.owned_data->size() : 0;
+        if (s.len == 0 || got != want) {
+            LOGERROR("fetch_from[partition={}]: slot {} carries {} bytes for {} block(s) of {} -- reply refused",
+                     boost::uuids::to_string(partition_uuid), s.lsn, got, s.len, page_size_);
+            return std::unexpected(std::make_error_condition(std::errc::protocol_error));
+        }
+    }
     // Provenance: the responder may have missed a login that dropped some of its slots, and the dLSN may have been
     // reused since. Such a slot is not held as far as this member is concerned.
     {
