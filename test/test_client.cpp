@@ -92,6 +92,17 @@ std::vector< uint8_t > rd(craft::craft_client& c, uint64_t off_blk, uint64_t nbl
 
 // Only the leader accepts the write, so it journals the slot while quorum(3)=2 goes unmet: the write fails and
 // the slot stays unresolved for the rest of the session (failed writes are resolved at the next login).
+// A write returns once a quorum acks it; its other legs may still be on the wire. Waits until every replica's journal
+// reaches dlsn, so a test that checks per-replica state isn't racing a late leg.
+void wait_every_leg(Cluster& cl, int64_t dlsn) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    for (auto& r : cl.set.replicas)
+        while (r->stats().last_append_lsn < dlsn && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    for (auto& r : cl.set.replicas)
+        ASSERT_GE(r->stats().last_append_lsn, dlsn) << "every leg of dLSN " << dlsn << " landed";
+}
+
 void write_subquorum(Cluster& cl, uint64_t off_blk, std::vector< uint8_t >& buf) {
     cl.set.net->force_subquorum({craft::mem_replica_id(cl.vid, 0)});
     EXPECT_FALSE(wr(*cl.client, off_blk, buf));
@@ -267,7 +278,8 @@ TEST(CraftClient, N3_FailedWriteIsNotResolvedDuringTheSession) {
     auto v1 = page_of(0x41);
 
     ASSERT_TRUE(wr(*cl.client, 4, v0)); // dLSN 0
-    write_subquorum(cl, 4, v1);         // dLSN 1 fails: only the leader journals it
+    wait_every_leg(cl, 0);
+    write_subquorum(cl, 4, v1); // dLSN 1 fails: only the leader journals it
 
     EXPECT_EQ(cl.client->commit_lsn(), 0) << "the failed write pins the frontier for the rest of the session";
     EXPECT_EQ(rd(*cl.client, 4), v0) << "an overlapping read is served as of just before the failed write";
@@ -429,6 +441,9 @@ TEST(CraftClient, N3_OldSessionWriteBetweenPollAndResolutionIsRejected) {
     auto v = page_of(0x60);
     ASSERT_TRUE(wr(*cl.client, 1, v)); // dLSN 0
     uint64_t const old_term = cl.client->term();
+    // A leg still on the wire would land after the fence as a second stale write there: the hook's must be the only
+    // ones.
+    wait_every_leg(cl, 0);
 
     auto late = page_of(0x61);
     int rejected = 0;
@@ -1269,10 +1284,14 @@ TEST(CraftClient, ReadAfterReplacingTheOnlyMemberRecoversWithoutAWrite) {
     ASSERT_TRUE(wr(*client, 2, a));
     ASSERT_FALSE(client->replace_member(set.replicas[0]->id(), set.replicas[0]));
     ASSERT_FALSE(client->route_caught_up(0));
+    // NOT_ELIGIBLE first; the keep_alive that read sends admits the member once it completes, asynchronously: retry
+    // against a deadline, not a count, which back-to-back reads can use up before it lands.
     bool served = false;
-    for (int i = 0; i < 50 && !served; ++i) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (!served && std::chrono::steady_clock::now() < deadline) {
         auto buf = std::vector< uint8_t >(PAGE);
-        served = rd_ok(*client, 2, buf) && buf == a; // NOT_ELIGIBLE first; its keep_alive admits the member
+        served = rd_ok(*client, 2, buf) && buf == a;
+        if (!served) std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
     EXPECT_TRUE(served);
     EXPECT_TRUE(client->route_caught_up(0));
