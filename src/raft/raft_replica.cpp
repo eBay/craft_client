@@ -372,6 +372,11 @@ result< std::vector< JournalSlot > > RaftReplica::fetch_from(craft_peer& peer, b
             }
         }));
     if (!r) return std::unexpected(r.error());
+    // Reclaimed is not absent: a slot this peer reclaimed would be omitted from its reply, and resolution would count
+    // that as evidence the peer lacks it (a wrong Empty verdict). If its floor reaches into what was asked, the peer
+    // gives no answer about those slots: treat it as not responding.
+    if (r->reclaimed_below >= 0 && !lsns.empty() && r->reclaimed_below >= lsns.front())
+        return std::unexpected(make_error_condition(craft_error::RECLAIMED));
     // Provenance: the responder may have missed a login that dropped some of its slots, and the dLSN may have been
     // reused since. Such a slot is not held as far as this member is concerned.
     {
@@ -716,6 +721,11 @@ session_info RaftReplica::srv_session_info(std::array< uint8_t, 16 > const&) con
 void RaftReplica::internal_login(InternalLoginMsg m) {
     {
         std::lock_guard< std::mutex > g{mu_};
+        // Truncate BEFORE the new session is admitted, under the same lock: IO checks the term under mu_, so no
+        // new-session write can land above the watermark and then be deleted by this truncation. A known watermark of
+        // -1 is a real one (the login dropped every slot); only an unknown one (an entry logged before the field
+        // existed) truncates nothing.
+        if (m.watermark_known) truncate_above_locked(m.rs_commit_lsn);
         state_.client_token = m.client_token;
         state_.term = m.term;
         if (m.watermark_known) logins_[m.term] = m.rs_commit_lsn; // an unknown watermark proves nothing
@@ -725,9 +735,6 @@ void RaftReplica::internal_login(InternalLoginMsg m) {
             pending_login_timer_.reset();
         }
     }
-    // A known watermark of -1 is a real one: the login dropped every slot. Only an unknown watermark (an entry logged
-    // before the field existed) truncates nothing.
-    if (m.watermark_known) { cold_truncate_above(m.rs_commit_lsn); }
     {
         std::lock_guard< std::mutex > lk(login_mu_);
         login_done_ = true;

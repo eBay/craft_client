@@ -290,6 +290,7 @@ protected:
     void cold_fence(uint64_t term);    // login fence: reject the old session's writes before the poll
     void cold_apply_login(uint64_t client_token, uint64_t term);
     void cold_truncate_above(int64_t rs_commit_lsn);
+    void truncate_above_locked(int64_t rs_commit_lsn);      // caller holds mu_
     void cold_install_slot(int64_t dlsn, MemJournalSlot s); // fill a hole; never overwrites an entry
     // Login reconciliation: install `s` where the slot is absent, or replace an uncommitted copy written at an OLDER
     // session term (a later login dropped it). Never touches a verdict, a committed slot, or a same/newer copy.

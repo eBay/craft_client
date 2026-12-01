@@ -553,9 +553,12 @@ void MemCraftReplica::cold_apply_logout() {
 }
 void MemCraftReplica::cold_truncate_above(int64_t rs_commit_lsn) {
     std::lock_guard< std::mutex > g{mu_};
+    truncate_above_locked(rs_commit_lsn);
+    on_state_changed();
+}
+void MemCraftReplica::truncate_above_locked(int64_t rs_commit_lsn) {
     journal_->erase(journal_->upper_bound(rs_commit_lsn), journal_->end());
     state_.last_append_lsn = std::min(state_.last_append_lsn, rs_commit_lsn);
-    on_state_changed();
 }
 
 // ── resolution-round hooks (driven by MemTransport::run_resolution) ──
