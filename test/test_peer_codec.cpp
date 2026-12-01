@@ -387,6 +387,27 @@ TEST(PeerProvenance, ASlotALaterLoginDroppedIsNotHeld) {
     EXPECT_FALSE(peer::dropped_by_a_later_login(logins, 1000, 0)) << "no term: cannot judge";
 }
 
+// A reply that is not a valid continuation of the request is refused before the consumer sees it: otherwise its
+// omissions would be read as "not held".
+TEST(PeerFetchAll, AnInvalidContinuationIsRefused) {
+    std::vector< lsn_range > const asked{{0, 9}, {20, 29}};
+    EXPECT_TRUE(peer::valid_continuation(asked, reply({0, 4}, 5)));
+    EXPECT_TRUE(peer::valid_continuation(asked, reply({0, 4}, 20))) << "next may jump to the next range";
+    EXPECT_TRUE(peer::valid_continuation(asked, reply({0, 25}, -1)));
+    EXPECT_FALSE(peer::valid_continuation(asked, reply({0, 12}, 20))) << "a slot outside every requested range";
+    EXPECT_FALSE(peer::valid_continuation(asked, reply({0}, 15))) << "next outside every requested range";
+    EXPECT_FALSE(peer::valid_continuation(asked, reply({0, 5}, 3))) << "a slot at or past next";
+    EXPECT_FALSE(peer::valid_continuation(asked, reply({0}, 40))) << "next past everything asked";
+
+    scripted_peer p;
+    p.replies.push_back(reply({0, 1}, 50)); // would silently skip the rest of the request
+    std::size_t chunks = 0;
+    auto const r = rg(peer::fetch_all(p, ctx(), asked, 0, [&](fetch_result&) { ++chunks; }));
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::protocol_error));
+    EXPECT_EQ(chunks, 0u);
+}
+
 TEST(PeerFetchAll, ATransportErrorStopsTheLoop) {
     scripted_peer p;
     p.replies.push_back(reply({0}, 1));

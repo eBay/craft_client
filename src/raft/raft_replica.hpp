@@ -89,6 +89,8 @@ private:
     result< void > sync_rs_commit_lsn(boost::uuids::uuid const& vol_uuid, int64_t rs_commit_lsn, uint64_t client_token,
                                       uint64_t term);
     void internal_login(InternalLoginMsg m);
+    bool begin_apply(uint64_t log_idx); // false: applied before a restart replayed the log
+    void end_apply(uint64_t log_idx);   // records log_idx as applied (persisted with the state)
     void raft_init();
     void replica_init(std::string const& replica_config_path);
     void recover_partitions();

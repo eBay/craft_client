@@ -204,6 +204,11 @@ inline bool dropped_by_a_later_login(std::map< uint64_t, int64_t > const& logins
 }
 
 // ── caller side: fetch every range, one bounded reply at a time ──
+// True if `r` is a valid reply to a request for `asked`: every slot inside a requested range (and below `next`), and
+// `next` (unless -1) inside a requested range, past the last slot and past the first requested dLSN. A requester reads
+// a reply's omissions as "not held", so an invalid continuation must never be accepted. fetch_all checks it.
+bool valid_continuation(std::vector< lsn_range > const& asked, fetch_result const& r);
+
 struct fetch_all_result {
     std::size_t slots{0};        // slots handed to on_chunk
     std::size_t replies{0};      // round trips

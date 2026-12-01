@@ -58,6 +58,11 @@ struct CraftPartitionState {
     int64_t last_append_lsn{-1}; // highest appended dLSN (may be uncommitted)
     uint64_t client_token{0};    // token from the last successful InternalLogin
     uint64_t term{0};            // current session term
+    // The highest RAFT log index whose entry this replica applied (-1: none). Persisted with the rest of the state, so
+    // a restart that replays the log (the state machine's commit index starts over) skips what was already applied:
+    // re-applying an old InternalLogin would truncate writes committed after it, an old Sync would re-void reused
+    // dLSNs. The reference model fronts one partition per replica, so one index suffices.
+    int64_t applied_raft_idx{-1};
 };
 
 // A read-only snapshot of one replica's CRAFT state, for observability (the craft_ublk REST endpoint and

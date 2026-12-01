@@ -243,6 +243,22 @@ std::vector< lsn_range > ranges_from(std::vector< lsn_range > const& ranges, int
 
 // ── caller side ──
 
+namespace {
+bool in_ranges(std::vector< lsn_range > const& ranges, int64_t lsn) {
+    return std::any_of(ranges.begin(), ranges.end(), [lsn](lsn_range const& g) { return g.lo <= lsn && lsn <= g.hi; });
+}
+} // namespace
+
+bool valid_continuation(std::vector< lsn_range > const& asked, fetch_result const& r) {
+    for (auto const& s : r.slots) {
+        if (!in_ranges(asked, s.lsn)) return false;
+        if (r.next >= 0 && s.lsn >= r.next) return false;
+    }
+    if (r.next < 0) return true;
+    if (!in_ranges(asked, r.next) || r.next <= asked.front().lo) return false;
+    return r.slots.empty() || r.next > r.slots.back().lsn;
+}
+
 async_result< fetch_all_result > fetch_all(craft_peer& peer, peer_ctx ctx, std::vector< lsn_range > ranges,
                                            uint64_t max_bytes, std::function< void(fetch_result&) > on_chunk) {
     fetch_all_result out;
@@ -265,8 +281,10 @@ async_result< fetch_all_result > fetch_all(craft_peer& peer, peer_ctx ctx, std::
                 // The responder took a login between two replies: what it serves now may belong to another session.
                 co_return std::unexpected(make_error_condition(craft_error::STALE_TERM));
             }
-            // A reply must cover something: `next` past the first requested dLSN.
-            if (r->next >= 0 && r->next <= batch.front().lo)
+            // A reply must be a valid continuation of what was asked, or the requester would read its omissions as
+            // "not held": every slot inside a requested range and below `next`; `next` itself inside a requested
+            // range, past the last slot and past the first requested dLSN (progress).
+            if (!valid_continuation(batch, *r))
                 co_return std::unexpected(std::make_error_condition(std::errc::protocol_error));
             out.reclaimed_below = std::max(out.reclaimed_below, r->reclaimed_below);
             out.slots += r->slots.size();

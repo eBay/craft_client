@@ -182,8 +182,11 @@ void RaftReplica::raft_init() {
             }
             LOGDEBUG("commit[{}][partition={}]: applying SyncRSCommitLSN rs_commit_lsn={} empty_slots={}", log_idx,
                      boost::uuids::to_string(partition_uuid), m.rs_commit_lsn, m.empty_slots.size());
-            commit_worker_->push_task(
-                [this, partition_uuid, m = std::move(m)]() mutable { apply_sync(partition_uuid, std::move(m)); });
+            commit_worker_->push_task([this, log_idx, partition_uuid, m = std::move(m)]() mutable {
+                if (!begin_apply(log_idx)) return;
+                apply_sync(partition_uuid, std::move(m));
+                end_apply(log_idx);
+            });
             break;
         }
         case Operation::InternalLogin: {
@@ -196,7 +199,11 @@ void RaftReplica::raft_init() {
             }
             LOGDEBUG("commit[{}][partition={}]: applying InternalLogin term={} client_token={}", log_idx,
                      boost::uuids::to_string(partition_uuid), m.term, m.client_token);
-            commit_worker_->push_task([this, partition_uuid, m = std::move(m)]() mutable { internal_login(m); });
+            commit_worker_->push_task([this, log_idx, m = std::move(m)]() mutable {
+                if (!begin_apply(log_idx)) return;
+                internal_login(m);
+                end_apply(log_idx);
+            });
             break;
         }
         default:
@@ -207,6 +214,23 @@ void RaftReplica::raft_init() {
 
     raft_service_->add_commit_cb(std::move(commit_cb));
     LOGDEBUG("RaftReplica constructed [id={}] lba_size={}", boost::uuids::to_string(ep_.id), page_size_);
+}
+
+// Entries apply in log order on the commit worker. One at or below the persisted applied index was applied before a
+// restart replayed the log: skip it.
+bool RaftReplica::begin_apply(uint64_t log_idx) {
+    std::lock_guard< std::mutex > g{mu_};
+    if (static_cast< int64_t >(log_idx) <= state_.applied_raft_idx) {
+        LOGINFO("commit[{}]: already applied before a restart (applied up to {}), skipped", log_idx,
+                state_.applied_raft_idx);
+        return false;
+    }
+    return true;
+}
+void RaftReplica::end_apply(uint64_t log_idx) {
+    std::lock_guard< std::mutex > g{mu_};
+    state_.applied_raft_idx = std::max(state_.applied_raft_idx, static_cast< int64_t >(log_idx));
+    on_state_changed();
 }
 
 void RaftReplica::recover_partitions() {
