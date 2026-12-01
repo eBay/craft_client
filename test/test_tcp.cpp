@@ -538,6 +538,10 @@ namespace craft {
 struct RaftReplicaProbe {
     static poll_reply poll(RaftReplica& r, uint64_t term) { return r.do_get_rs_commit_lsn(term, /*is_login=*/true); }
     static void apply_login(RaftReplica& r, InternalLoginMsg m) { r.internal_login(std::move(m)); }
+    static result< std::vector< JournalSlot > > fetch_from(RaftReplica& r, craft_peer& peer,
+                                                           std::vector< int64_t > const& lsns) {
+        return r.fetch_from(peer, boost::uuids::uuid{}, 1, lsns);
+    }
     static std::map< uint64_t, int64_t > logins(RaftReplica& r) {
         std::lock_guard< std::mutex > g{r.mu_};
         return r.state_.logins;
@@ -620,6 +624,48 @@ TEST(CraftRaftReplica, ANewerFenceKeepsItsBackstop) {
     EXPECT_FALSE(info.fenced);
     EXPECT_EQ(info.term, 2u);
     EXPECT_TRUE(zero_write(*r, 2, 0).has_value());
+}
+
+namespace {
+// A peer that answers every fetch with one data slot at `lsn` carrying `bytes` bytes for one block.
+struct ShortSlotPeer : craft::craft_peer {
+    std::size_t bytes;
+    explicit ShortSlotPeer(std::size_t b) : bytes{b} {}
+    craft::async_result< craft::poll_reply > get_rs_commit_lsn(craft::peer_ctx const&, bool) override {
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
+    craft::async_result< craft::fetch_result > fetch_data(craft::peer_ctx const&,
+                                                          std::vector< craft::lsn_range > ranges, uint64_t) override {
+        craft::fetch_result r;
+        craft::JournalSlot s;
+        s.lsn = ranges.front().lo;
+        s.term = 1;
+        s.lba = 0;
+        s.len = 1;
+        s.owned_data = std::make_shared< std::vector< uint8_t > >(bytes, 0xAB);
+        s.data.size = bytes;
+        s.data.iovs = {iovec{s.owned_data->data(), bytes}};
+        r.slots.push_back(std::move(s));
+        co_return r;
+    }
+};
+} // namespace
+
+// A data slot whose payload isn't its len blocks is refused with the whole reply: a read indexes into it a page at a
+// time and would run past a short one.
+TEST(CraftRaftReplica, AFetchedSlotWhoseBytesDontMatchItsBlocksIsRefused) {
+    auto reg = std::make_shared< craft::registry_manager >();
+    auto r = raft_replica(reg, boost::uuids::random_generator()());
+    ShortSlotPeer short_peer{k_lba / 2};
+    auto const refused = craft::RaftReplicaProbe::fetch_from(*r, short_peer, {5});
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), std::make_error_condition(std::errc::protocol_error));
+
+    ShortSlotPeer whole_peer{k_lba};
+    auto const ok = craft::RaftReplicaProbe::fetch_from(*r, whole_peer, {5});
+    ASSERT_TRUE(ok.has_value()) << ok.error().message();
+    ASSERT_EQ(ok->size(), 1u);
+    EXPECT_EQ((*ok)[0].lsn, 5);
 }
 
 // The login history is persisted with the rest of the state: a restart's log replay skips the InternalLogins applied

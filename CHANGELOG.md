@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   free SQE) keeps the connection.
 - The in-memory reference cluster's login resolves every unresolved slot up to its starting point.
 
+### Fixed
+- The RAFT reference replica refuses a fetched data slot whose payload isn't exactly its `len` blocks. A read
+  indexes into a slot's bytes a page at a time, so a short payload from a peer read past it. The reply counts as
+  no answer, not as evidence that the peer lacks the slot.
+
 ## 0.8.0
 
 ### Changed (breaking, peer plane only; craft_client's IO API is unchanged)
