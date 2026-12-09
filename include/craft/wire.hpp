@@ -268,8 +268,14 @@ struct get_rs_commit_lsn_rsp {
     uint64_t fence_term;        // the term a login fenced it at (== session_term when not fenced)
     int64_t journal_floor;      // its journal holds nothing at or below this (-1: nothing reclaimed)
     uint8_t snapshot_receiving; // 1: installing a snapshot (serves no data meanwhile)
-    uint8_t reserved[7];
+    uint8_t flags;              // k_poll_rsp_client_quiet
+    uint8_t reserved[2];
+    // With k_poll_rsp_client_quiet: milliseconds since the responder last took an op from the client of its session
+    // (saturating). Without it (a responder from before this field wrote the byte 0): not reported.
+    uint32_t client_quiet_ms;
 };
+// get_rs_commit_lsn_rsp::flags: client_quiet_ms is set.
+constexpr uint8_t k_poll_rsp_client_quiet = 0x01;
 
 // FetchData: the held slots in `range_count` inclusive [lo, hi] dLSN ranges (body: range_count x {i64 lo, i64 hi},
 // ascending, non-overlapping), as many as fit in `max_bytes` of slot data (0: the responder's max_tx). Bounded by
@@ -354,6 +360,10 @@ static_assert(sizeof(volume_create_req) == 32);
 static_assert(sizeof(peer_req_hdr) == 40);
 static_assert(sizeof(get_rs_commit_lsn_req) == 48);
 static_assert(sizeof(get_rs_commit_lsn_rsp) == 48);
+// client_quiet_ms took reserved bytes: every field before it stays where it was.
+static_assert(offsetof(get_rs_commit_lsn_rsp, snapshot_receiving) == 40);
+static_assert(offsetof(get_rs_commit_lsn_rsp, flags) == 41);
+static_assert(offsetof(get_rs_commit_lsn_rsp, client_quiet_ms) == 44);
 static_assert(sizeof(fetch_data_req) == 56);
 static_assert(sizeof(fetch_slot_desc) == 48);
 static_assert(sizeof(fetch_data_rsp) == 32);

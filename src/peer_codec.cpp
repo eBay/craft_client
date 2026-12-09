@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 
 #include <craft/wire.hpp> // the peer v2 layouts: ONE definition, shared with the TCP binding
 
@@ -94,6 +95,11 @@ std::vector< uint8_t > encode_get_rs_commit_lsn_rsp(poll_reply const& r) {
     w.fence_term = r.fence_term;
     w.journal_floor = r.journal_floor;
     w.snapshot_receiving = r.snapshot_receiving ? 1 : 0;
+    if (r.client_quiet_ms >= 0) {
+        w.flags |= wire::k_poll_rsp_client_quiet;
+        w.client_quiet_ms =
+            static_cast< uint32_t >(std::min< int64_t >(r.client_quiet_ms, std::numeric_limits< uint32_t >::max()));
+    }
     std::vector< uint8_t > out;
     append_pod(out, w);
     return out;
@@ -102,8 +108,15 @@ std::vector< uint8_t > encode_get_rs_commit_lsn_rsp(poll_reply const& r) {
 std::expected< poll_reply, decode_error > decode_get_rs_commit_lsn_rsp(std::span< uint8_t const > payload) {
     if (payload.size() != sizeof(wire::get_rs_commit_lsn_rsp)) return std::unexpected(decode_error::truncated);
     auto const w = get< wire::get_rs_commit_lsn_rsp >(payload.data());
-    return poll_reply{lsn_pair{w.commit_lsn, w.last_append_lsn}, w.session_term, w.fence_term, w.journal_floor,
-                      w.snapshot_receiving != 0};
+    // A reply without the flag is from a responder that doesn't report the client (its reserved bytes are 0).
+    int64_t const client_quiet_ms =
+        (w.flags & wire::k_poll_rsp_client_quiet) != 0 ? static_cast< int64_t >(w.client_quiet_ms) : int64_t{-1};
+    return poll_reply{lsn_pair{w.commit_lsn, w.last_append_lsn},
+                      w.session_term,
+                      w.fence_term,
+                      w.journal_floor,
+                      w.snapshot_receiving != 0,
+                      client_quiet_ms};
 }
 
 // ── fetch_data request ───────────────────────────────────────────────────────────────────────────
