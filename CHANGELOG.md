@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+- **A poll reply says how long since the responder last heard from the client.** `poll_reply::client_quiet_ms`
+  (wire: `get_rs_commit_lsn_rsp::flags` bit `k_poll_rsp_client_quiet` and `client_quiet_ms`, in bytes that were
+  reserved) is the milliseconds since the responder last took an op from the client of its session, saturating at
+  `UINT32_MAX`; -1 when not reported. A leader asks this before it ends a session its own lease calls quiet: a
+  client cut off from the leader alone still writes to and reads from the other members. The reply stays 48 bytes and
+  `k_peer_version` stays 2: an older responder's reply reads as not reported, and an older requester ignores the
+  bytes. The reference replicas don't report it (-1).
+
 ### Changed
 - **A failed write is resolved at the next login, not during the session.** A sub-quorum write no longer fires the
   client-requested resolution round: the application gets the error, the slot pins the frontier, and overlapping

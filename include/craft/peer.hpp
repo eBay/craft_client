@@ -94,6 +94,11 @@ struct poll_reply {
     uint64_t fence_term{0};    // == session_term unless a login fenced this replica
     int64_t journal_floor{-1}; // the journal holds nothing at or below this (-1: nothing reclaimed)
     bool snapshot_receiving{false};
+    // How long since the responder last took an op (write, read, keep_alive, ...) from the client of `session_term`,
+    // in milliseconds. -1: not reported -- the responder hasn't heard from that client since it started, or predates
+    // the field. A leader asks this before ending a session its own lease says is quiet: a client that still reaches
+    // another member isn't gone. On the wire it saturates at UINT32_MAX ms (about 49.7 days).
+    int64_t client_quiet_ms{-1};
 };
 
 // FetchData reply: held slots in ascending dLSN order, at most one reply's worth.

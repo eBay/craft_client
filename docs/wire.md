@@ -509,7 +509,17 @@ responder whose session term is older may be an old session's, for any slot abov
 **GET_RS_COMMIT_LSN** (17/18). Request: `peer_req_hdr`, `is_login`. With `is_login` the responder fences at
 `session_term` (refuses the old session's writes from then on). Reply (48 bytes): `commit_lsn`, `last_append_lsn`,
 `session_term`, `fence_term` (equal to `session_term` unless a login fenced it), `journal_floor` (the journal holds
-nothing at or below it; -1: nothing reclaimed), `snapshot_receiving`.
+nothing at or below it; -1: nothing reclaimed), `snapshot_receiving`, `flags`, `client_quiet_ms`.
+
+- **Client quiet time.** With `k_poll_rsp_client_quiet` (bit 0 of `flags`), `client_quiet_ms` is how long ago, in
+  milliseconds, the responder last took an op (a write, read, keep-alive, resolve, login or logout) from the client
+  of its session; it saturates at `UINT32_MAX`. Without the flag it is not reported: the responder has not heard from
+  that client since it started, or predates the field. A leader whose lease says the client has gone quiet asks the
+  members this before it ends the session: a client that still reaches one member (it writes to and reads from every
+  member, not only the leader) is not gone.
+- **Compatibility.** `flags` and `client_quiet_ms` took bytes that were `reserved` (written 0, ignored on read), so the
+  reply is still 48 bytes and `k_peer_version` is still 2: an older responder's reply reads as "not reported", and an
+  older requester ignores the new bytes.
 
 **FETCH_DATA** (19/20). Request: `peer_req_hdr`, `range_count`, `max_bytes`; body: `range_count` inclusive
 `[lo, hi]` dLSN pairs, ascending and non-overlapping, at most `k_fetch_max_ranges` (4096). Reply header (32 bytes):

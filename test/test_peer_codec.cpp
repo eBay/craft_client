@@ -82,7 +82,7 @@ TEST(PeerCodec, PollRoundTrips) {
     EXPECT_EQ(d->ctx.session_term, 3u);
     EXPECT_TRUE(d->is_login);
 
-    poll_reply const r{lsn_pair{10, 12}, 3, 4, 5, true};
+    poll_reply const r{lsn_pair{10, 12}, 3, 4, 5, true, 1500};
     auto const rsp = peer::decode_get_rs_commit_lsn_rsp(peer::encode_get_rs_commit_lsn_rsp(r));
     ASSERT_TRUE(rsp.has_value());
     EXPECT_EQ(rsp->lsns.commit_lsn, 10);
@@ -91,6 +91,59 @@ TEST(PeerCodec, PollRoundTrips) {
     EXPECT_EQ(rsp->fence_term, 4u);
     EXPECT_EQ(rsp->journal_floor, 5);
     EXPECT_TRUE(rsp->snapshot_receiving);
+    EXPECT_EQ(rsp->client_quiet_ms, 1500);
+}
+
+TEST(PeerCodec, AReplyThatHasNotHeardFromTheClientSaysSo) {
+    // -1 (no op from the session's client since the responder started) goes out without the flag, and reads back -1.
+    poll_reply const r{lsn_pair{10, 12}, 3, 3};
+    auto const enc = peer::encode_get_rs_commit_lsn_rsp(r);
+    EXPECT_EQ(enc[offsetof(wire::get_rs_commit_lsn_rsp, flags)], 0);
+    auto const rsp = peer::decode_get_rs_commit_lsn_rsp(enc);
+    ASSERT_TRUE(rsp.has_value());
+    EXPECT_EQ(rsp->client_quiet_ms, -1);
+
+    // 0 (an op this millisecond) is a report, not "not reported".
+    auto const now = peer::decode_get_rs_commit_lsn_rsp(
+        peer::encode_get_rs_commit_lsn_rsp(poll_reply{lsn_pair{10, 12}, 3, 3, -1, false, 0}));
+    ASSERT_TRUE(now.has_value());
+    EXPECT_EQ(now->client_quiet_ms, 0);
+}
+
+TEST(PeerCodec, AQuietTimeTooLongForTheWireSaturates) {
+    poll_reply const r{lsn_pair{10, 12}, 3, 3, -1, false, int64_t{1} << 40};
+    auto const rsp = peer::decode_get_rs_commit_lsn_rsp(peer::encode_get_rs_commit_lsn_rsp(r));
+    ASSERT_TRUE(rsp.has_value());
+    EXPECT_EQ(rsp->client_quiet_ms, int64_t{UINT32_MAX});
+}
+
+TEST(PeerCodec, AReplyFromBeforeTheQuietTimeReadsAsNotReported) {
+    // A responder from before client_quiet_ms wrote every reserved byte 0: the flag is clear, so the field reads as
+    // not reported, and every older field decodes as it always did.
+    std::vector< uint8_t > old(sizeof(wire::get_rs_commit_lsn_rsp), 0);
+    int64_t const commit = 10, append = 12, floor = 5;
+    uint64_t const term = 3, fence = 4;
+    std::memcpy(old.data() + offsetof(wire::get_rs_commit_lsn_rsp, commit_lsn), &commit, sizeof(commit));
+    std::memcpy(old.data() + offsetof(wire::get_rs_commit_lsn_rsp, last_append_lsn), &append, sizeof(append));
+    std::memcpy(old.data() + offsetof(wire::get_rs_commit_lsn_rsp, session_term), &term, sizeof(term));
+    std::memcpy(old.data() + offsetof(wire::get_rs_commit_lsn_rsp, fence_term), &fence, sizeof(fence));
+    std::memcpy(old.data() + offsetof(wire::get_rs_commit_lsn_rsp, journal_floor), &floor, sizeof(floor));
+    old[offsetof(wire::get_rs_commit_lsn_rsp, snapshot_receiving)] = 1;
+    auto const rsp = peer::decode_get_rs_commit_lsn_rsp(old);
+    ASSERT_TRUE(rsp.has_value());
+    EXPECT_EQ(rsp->lsns.commit_lsn, 10);
+    EXPECT_EQ(rsp->lsns.last_append_lsn, 12);
+    EXPECT_EQ(rsp->session_term, 3u);
+    EXPECT_EQ(rsp->fence_term, 4u);
+    EXPECT_EQ(rsp->journal_floor, 5);
+    EXPECT_TRUE(rsp->snapshot_receiving);
+    EXPECT_EQ(rsp->client_quiet_ms, -1);
+
+    // Bytes in the field without the flag are ignored, as reserved bytes are.
+    old[offsetof(wire::get_rs_commit_lsn_rsp, client_quiet_ms)] = 0x7f;
+    auto const ignored = peer::decode_get_rs_commit_lsn_rsp(old);
+    ASSERT_TRUE(ignored.has_value());
+    EXPECT_EQ(ignored->client_quiet_ms, -1);
 }
 
 TEST(PeerCodec, ARequestOfAnotherVersionIsRefused) {
