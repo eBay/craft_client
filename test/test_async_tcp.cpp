@@ -85,6 +85,13 @@ async_status issue_proxy_write(CraftTcpReplica* p, ::io_uring* q, client_hdr hdr
     done->fetch_add(1, std::memory_order_relaxed);
     co_return sisl::ok();
 }
+async_status issue_write_result(client_handle c, ::io_uring* q, uint64_t addr, uint64_t len, sisl::sg_list buf,
+                                std::shared_ptr< std::optional< result< size_t > > > out,
+                                std::shared_ptr< std::atomic< int > > done) {
+    *out = co_await craft::write(c, q, addr, len, buf);
+    done->fetch_add(1, std::memory_order_relaxed);
+    co_return sisl::ok();
+}
 async_status issue_proxy_write_result(CraftTcpReplica* p, ::io_uring* q, client_hdr hdr, int64_t dlsn, uint64_t addr,
                                       uint64_t len, sisl::sg_list buf,
                                       std::shared_ptr< std::optional< result< lsn_pair > > > out,
@@ -310,7 +317,15 @@ TEST(CraftAsyncTcp, LogsInAgainOnALiveRingAfterTheSessionEnded) {
     ASSERT_TRUE(rg(craft::write(other, blk(1), PAGE, one_iov(b))).has_value());
 
     auto c = page_of(0x63);
-    EXPECT_FALSE(write_on_ring(2, c)) << "the ended session's write is fenced";
+    {
+        auto out = std::make_shared< std::optional< result< size_t > > >();
+        auto done = std::make_shared< std::atomic< int > >(0);
+        issue_write_result(client, &driver.ring, blk(2), PAGE, one_iov(c), out, done).detach();
+        ASSERT_TRUE(driver.drive_until([&] { return done->load() == 1; }));
+        ASSERT_TRUE(out->has_value());
+        ASSERT_FALSE((*out)->has_value()) << "the ended session's write is fenced";
+        EXPECT_EQ((*out)->error(), make_error_condition(craft_error::STALE_TERM)) << "and says the session ended";
+    }
 
     // Quiet: the failed write's verb returned; reap what it left on the ring.
     ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
@@ -339,8 +354,14 @@ TEST(CraftAsyncTcp, LogsInAgainOnALiveRingAfterTheSessionEnded) {
     ASSERT_TRUE(out->has_value());
     ASSERT_FALSE((*out)->has_value());
     EXPECT_EQ((*out)->error(), make_error_condition(craft_error::STALE_TERM));
+    // The refused op sent nothing and left the connection bound at the new term: member 1 journals the next write
+    // over it. Re-binding it for the old term would have had the server reject that HELO and the socket dropped, so
+    // member 1's leg of this write would fail.
+    auto const slots_before = set.server->journal_slots(1);
     auto d = page_of(0x65);
     EXPECT_TRUE(write_on_ring(4, d)) << "the new session's ops still go through";
+    ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
+    EXPECT_EQ(set.server->journal_slots(1), slots_before + 1) << "member 1 took it on the same connection";
     EXPECT_EQ(read_on_ring(4), d);
 
     driver.drain_for(std::chrono::milliseconds{100});
