@@ -164,13 +164,14 @@ async_status craft_client::login(uint64_t client_token) {
 static async_result< lsn_pair > write_leg(::io_uring* q, std::shared_ptr< craft_replica > h,
                                           std::shared_ptr< read_route_map > route, client_hdr hdr, int64_t dlsn,
                                           uint64_t addr, uint64_t len, sisl::sg_list data, std::size_t idx,
-                                          uint64_t gen) {
+                                          uint64_t gen, leg_count leg) {
     result< lsn_pair > r = std::unexpected(make_error_condition(craft_error::REPLICA_DOWN));
     try {
         r = co_await h->write(q, hdr, dlsn, addr, len, std::move(data));
     } catch (...) {}
     route->record_completion(dlsn, idx, r.has_value());
     if (r.has_value()) route->advance_synced(idx, gen, r->commit_lsn); // any round-trip refreshes the watermark
+    leg.done();
     co_return r;
 }
 
@@ -195,7 +196,8 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
     std::shared_ptr< std::vector< result< lsn_pair > > > results;
 
     if (replicas.size() == 1) {
-        auto r = co_await write_leg(q, replicas[0], route_, hdr, dlsn, addr, len, std::move(data), 0, ms->gens[0]);
+        auto r = co_await write_leg(q, replicas[0], route_, hdr, dlsn, addr, len, std::move(data), 0, ms->gens[0],
+                                    leg_count{legs_});
         acks = r.has_value() ? 1 : 0;
         results = std::make_shared< std::vector< result< lsn_pair > > >(1, std::move(r));
     } else {
@@ -203,7 +205,8 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
         std::vector< async_result< lsn_pair > > futs;
         futs.reserve(replicas.size());
         for (std::size_t i = 0; i < replicas.size(); ++i) {
-            futs.push_back(write_leg(q, replicas[i], route_, hdr, dlsn, addr, len, data, i, ms->gens[i]));
+            futs.push_back(
+                write_leg(q, replicas[i], route_, hdr, dlsn, addr, len, data, i, ms->gens[i], leg_count{legs_}));
         }
         // `qr`, not `q`: the ring parameter stays nameable in this whole function (the failure branch below
         // forwards it into the resolution round).
@@ -233,11 +236,17 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
 
     std::size_t refused = 0;
     std::error_condition last_err{};
+    bool fenced = false;
     for (auto const& r : *results) {
         if (r.has_value()) continue;
         last_err = r.error();
         if (deterministic_reject(r.error())) ++refused;
+        if (r.error() == make_error_condition(craft_error::STALE_TERM)) fenced = true;
     }
+    // A leg fenced by a session term the client no longer holds says the session ended: report that, not whatever
+    // another leg failed with. A driver re-establishes the session on STALE_TERM; with one member down as the session
+    // ends, the last leg's REPLICA_DOWN would hide it, and the IO would keep failing while a quorum is reachable.
+    if (fenced) last_err = make_error_condition(craft_error::STALE_TERM);
 
     bool const provably_empty = (refused == replicas.size());
     tracker_->resolve(dlsn, provably_empty ? slot_outcome::empty : slot_outcome::failed);
@@ -403,10 +412,12 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
 // the router (advances synced_ -> the reclaim floor + recovery), then release the leg's one-outstanding flag.
 // Fire-and-forget, so it captures the map by shared_ptr (it may outlive the client) and the backend by value.
 static async_status fire_keepalive(::io_uring* q, std::shared_ptr< craft_replica > h, client_hdr hdr,
-                                   std::shared_ptr< read_route_map > route, std::size_t idx, uint64_t gen) {
+                                   std::shared_ptr< read_route_map > route, std::size_t idx, uint64_t gen,
+                                   leg_count leg) {
     auto r = co_await h->keep_alive(q, hdr);
     if (r.has_value()) route->advance_synced(idx, gen, r->commit_lsn);
     route->end_keepalive(idx, gen);
+    leg.done();
     co_return ok();
 }
 
@@ -422,7 +433,7 @@ void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx) {
         // the flag fires the leg, which then rides (and resumes on) THAT queue's ring; everything the detached
         // leg touches (advance_synced, the flag itself) is atomic/lock-guarded in the router.
         if (route_->try_begin_keepalive(m, ms->gens[m]))
-            fire_keepalive(q, ms->backends[m], hdr, route_, m, ms->gens[m]).detach();
+            fire_keepalive(q, ms->backends[m], hdr, route_, m, ms->gens[m], leg_count{legs_}).detach();
     }
 }
 
@@ -509,6 +520,7 @@ async_result< size_t > read(client_handle const& c, ::io_uring* q, uint64_t addr
 }
 async_status flush(client_handle const& c, ::io_uring* q) { return c->flush(q); }
 async_status logout(client_handle const& c) { return c->logout(); }
+std::size_t detached_legs(client_handle const& c) { return c->detached_legs(); }
 void drive_keepalives(client_handle const& c, std::size_t exclude_idx) { c->drive_keepalives(nullptr, exclude_idx); }
 void drive_keepalives(client_handle const& c, ::io_uring* q, std::size_t exclude_idx) {
     c->drive_keepalives(q, exclude_idx);

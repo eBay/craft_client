@@ -82,10 +82,22 @@ client_handle make_client(std::vector< std::shared_ptr< craft_replica > > replic
 // ring's address must not reappear as a new ring mid-life. Ordering contract: login (sync_get, a setup
 // thread) happens-before any queue's first verb; all queues quiesce and exit their rings before logout /
 // client teardown -- where "quiesce" includes reaping the DETACHED legs the queue's verbs spawned (straggler
-// writes, keep_alives), not just its own awaited ops.
+// writes, keep_alives), not just its own awaited ops. A later login on a live client is the exception: the rings
+// stay, but the client must be quiet, and its return must happen-before the queues' next verbs (release the held IO
+// through a mutex or a release/acquire flag). See login.
 
 // Establish the session, following NOT_LEADER redirects. Always blocking-tier: it brackets every ring's
 // lifetime (it learns lba/capacity/term before any queue IO exists) -- drive it with sync_get on a setup thread.
+//
+// LOGGING IN AGAIN on a live client (the session ended under it: its ops fail STALE_TERM after a lease logout, a
+// stand-in, or another client's login) is allowed without the queues exiting their rings, once the client is QUIET:
+// no verb of any queue is running (the driver holds new IO and has seen every verb it started return) and
+// detached_legs() reads 0. Rings stay bound to the client; each ring connection HELOs again at the new term on its
+// next op, and refuses an op that still carries an older term (STALE_TERM). Keep the client quiet until login
+// returns. The new session starts from the members' state: a write that failed in the old session was resolved by
+// the login that ended it (kept or declared Empty), so a driver that re-issues it writes it again, as any retry.
+// Whether to log in again is the driver's call: after another client's login it takes the volume back from that
+// owner.
 async_status login(client_handle const& c, uint64_t client_token);
 
 // Broadcast a write at a fresh dLSN; commit advances once quorum acks. Empty `data` is a zero write.
@@ -104,6 +116,11 @@ async_status flush(client_handle const& c, ::io_uring* q = nullptr);
 // Explicit, term-fenced session teardown. Best-effort; a fresh login re-establishes a session. Blocking-tier,
 // like login: every queue has quiesced and exited its ring by the time this runs.
 async_status logout(client_handle const& c);
+
+// Replica ops a verb left running after it returned: write legs past the quorum (stragglers) and keep_alives
+// (drive_keepalives, a read's refresh). Each rides the ring its verb was called with, so that queue must keep reaping
+// for the count to fall. 0, with no verb running, means the client is quiet (see login).
+std::size_t detached_legs(client_handle const& c);
 
 // Fire a keep_alive at every leg except `exclude_idx` that has none outstanding -- the timer-less liveness
 // drive. read() does this for the legs it did not serve; a ublk adapter's idle probe calls it too. The

@@ -6,7 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+- **Logging in again on a live client.** A client whose session ended under it (its ops fail `STALE_TERM` after a
+  lease logout, a stand-in, or another client's login) may call `login` again without its queues exiting their rings,
+  once it is quiet: no verb running and `craft::detached_legs(c)` 0. `detached_legs` is new: the write legs past the
+  quorum and the keep-alives still in flight. Each ring connection HELOs again at the new term on its next op, so
+  the same rings carry the new session. Whether to log in again is the driver's call (see `client.hpp`).
+
 ### Fixed
+- **A write that fails because its session ended reports `STALE_TERM`**, even when another leg failed differently.
+  With one member down as the session ended, the legs came back `[STALE_TERM, STALE_TERM, REPLICA_DOWN]` and the
+  write reported the last one, so a driver that re-establishes the session on `STALE_TERM` never did. Reads already
+  surfaced it (a fenced member's error ends the read at once).
+- **A connection never binds back to an older session term.** Ring connections now record the term they were HELO'd
+  at; an op with an older term fails `STALE_TERM` without being sent, on the ring and on the blocking path alike.
+  Before, a leftover op of an ended session could re-bind a blocking connection to the old term, and the server
+  would stamp that term on the new session's ops.
 - **A full-size blocking read above the default payload no longer fails.** The blocking connection parsed replies with
   a fixed bound sized for a 512 KiB payload at 512 B blocks. On a volume with a larger `max_tx` (block_mgr2 advertises
   1 MiB), a read over 512 KiB without a ring was refused as malformed by every member and failed `NO_QUORUM`. The

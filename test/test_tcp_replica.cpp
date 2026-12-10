@@ -117,6 +117,29 @@ TEST(CraftTcpReplica, FollowerLazyHelo) {
     server.stop();
 }
 
+// After a later login binds the connection at a newer term, an op still carrying the older term is refused with
+// STALE_TERM and does not HELO the connection back to it: the new session's ops keep going through.
+TEST(CraftTcpReplica, AnOlderTermDoesNotRebindTheConnection) {
+    auto server = make_server();
+    std::size_t const leader = server.leader_index();
+    auto const vol = server.volume_id();
+
+    {
+        CraftTcpReplica proxy{"127.0.0.1", server.port(leader), to_uuid(server.members()[leader].id), vol};
+        auto lr1 = rg(proxy.login(0x1234));
+        ASSERT_TRUE(lr1.has_value());
+        auto lr2 = rg(proxy.login(0x1234)); // logs in again: a newer term, this connection bound at it
+        ASSERT_TRUE(lr2.has_value());
+        ASSERT_GT(lr2->term, lr1->term);
+
+        auto ka = rg(proxy.keep_alive(nullptr, chdr(lr1->term)));
+        ASSERT_FALSE(ka.has_value());
+        EXPECT_EQ(ka.error(), make_error_condition(craft_error::STALE_TERM));
+        EXPECT_TRUE(rg(proxy.keep_alive(nullptr, chdr(lr2->term))).has_value()) << "still bound at the newer term";
+    }
+    server.stop();
+}
+
 // login() on a follower proxy surfaces the NOT_LEADER redirect (term 0 + leader_hint) as a value, not an error.
 TEST(CraftTcpReplica, LoginRedirectOnFollower) {
     auto server = make_server();

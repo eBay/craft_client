@@ -231,6 +231,39 @@ void run_queue(client_handle client, int qi, int writes, std::barrier<>& start, 
 // the protocol state (dLSN assignment, quorum, routing) is shared. Every write must land, the commit frontier
 // must reach the full cross-queue count (dLSNs stay dense under concurrent reserve), and every block must read
 // back its bytes on the queue that wrote it.
+// detached_legs, the write side of the re-login gate (client.hpp, login): a write returns at quorum while its leg to
+// the slow member is still running, and that leg keeps the count above 0. The count falls to 0 only once the leg has
+// finished -- the slow member then holds the write -- so a driver that waits for 0 never logs in under it.
+TEST(CraftAsyncMem, DetachedLegsCountsAWriteStragglerUntilItLands) {
+    volume_id_t const vid = boost::uuids::random_generator()();
+    auto set = craft::make_mem_replica_group(vid, 3, PAGE);
+    std::vector< std::shared_ptr< craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = craft::make_client(backends);
+    ASSERT_TRUE(rg(craft::login(client, TOKEN)).has_value());
+    EXPECT_EQ(craft::detached_legs(client), 0u) << "nothing in flight after login";
+
+    set.replicas[0]->set_delay(std::chrono::milliseconds{1});
+    set.replicas[1]->set_delay(std::chrono::milliseconds{1});
+    set.replicas[2]->set_delay(std::chrono::milliseconds{200}); // the straggler, well behind the quorum
+
+    ring_driver driver{64};
+    auto buf = page_of(0x5D);
+    auto wdone = std::make_shared< std::atomic< int > >(0);
+    auto wok = std::make_shared< std::atomic< int > >(0);
+    issue_write(client, &driver.ring, blk(0), PAGE, one_iov(buf), wdone, wok).detach();
+    EXPECT_EQ(craft::detached_legs(client), 3u) << "every leg is counted from the moment the write starts";
+
+    ASSERT_TRUE(driver.drive_until([&] { return wdone->load() == 1; }));
+    ASSERT_EQ(wok->load(), 1) << "the write returned at quorum";
+    EXPECT_EQ(journal_slots(set.replicas[2]), 0u) << "the straggler does not hold it yet";
+    EXPECT_EQ(craft::detached_legs(client), 1u) << "its leg is still counted after the verb returned";
+
+    ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
+    EXPECT_EQ(journal_slots(set.replicas[2]), 1u) << "the count fell only after the straggler landed the write";
+
+    driver.drain_for(std::chrono::milliseconds{25});
+}
+
 TEST(CraftAsyncMem, MultiQueueWriteReadRoundTrip) {
     constexpr int Q = 3; // queues (threads x rings)
     constexpr int N = 8; // writes per queue
