@@ -154,6 +154,96 @@ TEST(CraftAsyncTcp, DepthWriteReadRoundTripOverTcp) {
     driver.drain_for(std::chrono::milliseconds{100});
 }
 
+// A full max_tx read over the ring, served by a member the login did NOT run through. Such a member's transport
+// sizes what it accepts from the geometry the login reported; a read reply of max_tx bytes carries its extent table
+// on top, so a member left at the default (no block size, no room for the table) refused every full-size reply as
+// malformed and dropped the connection. Only the login member knew better, so the read failed once it was down.
+TEST(CraftAsyncTcp, FullSizeReadServedByAMemberTheLoginDidNotRunThrough) {
+    constexpr uint64_t k_capacity = uint64_t{64} << 20;
+    constexpr uint64_t k_len = wire::k_default_max_tx;
+
+    auto set = craft::make_tcp_replica_set(/*n=*/3, PAGE, k_capacity, wire::k_default_max_tx);
+    std::vector< std::shared_ptr< craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = craft::make_client(backends);
+    ASSERT_TRUE(rg(craft::login(client, TOKEN)).has_value()); // through replica 0
+    ASSERT_EQ(craft::max_tx(client), k_len);
+
+    ring_driver driver{512};
+
+    std::vector< uint8_t > wbuf(k_len);
+    for (std::size_t i = 0; i < wbuf.size(); ++i)
+        wbuf[i] = static_cast< uint8_t >(i * 7 + 3);
+    auto wdone = std::make_shared< std::atomic< int > >(0);
+    auto wok = std::make_shared< std::atomic< int > >(0);
+    issue_write(client, &driver.ring, 0, k_len, one_iov(wbuf), wdone, wok).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return wdone->load() == 1; }));
+    ASSERT_EQ(wok->load(), 1) << "the write reached all three members";
+    // Every member's commit covers the write, so each is eligible to serve it.
+    auto flushed = std::make_shared< std::atomic< bool > >(false);
+    issue_flush(client, &driver.ring, flushed).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return flushed->load(); }));
+
+    set.server->set_replica_up(0, false); // the login member: the read must be served by 1 or 2
+    std::vector< uint8_t > rbuf(k_len, 0);
+    auto rdone = std::make_shared< std::atomic< int > >(0);
+    auto rok = std::make_shared< std::atomic< int > >(0);
+    issue_read(client, &driver.ring, 0, k_len, one_iov(rbuf), rdone, rok).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return rdone->load() == 1; }));
+    EXPECT_EQ(rok->load(), 1) << "a full-size read reply from a member other than the login one is accepted";
+    EXPECT_EQ(rbuf, wbuf);
+
+    driver.drain_for(std::chrono::milliseconds{100});
+}
+
+// The same full-size read, served by a member replace_member swapped in mid-session (a replica move). Its transport
+// is new and never saw a login, so the client hands it the session's geometry before publishing it; without that it
+// refused the reply exactly as above.
+TEST(CraftAsyncTcp, FullSizeReadServedByASwappedInMember) {
+    constexpr uint64_t k_capacity = uint64_t{64} << 20;
+    constexpr uint64_t k_len = wire::k_default_max_tx;
+
+    auto set = craft::make_tcp_replica_set(/*n=*/3, PAGE, k_capacity, wire::k_default_max_tx);
+    std::vector< std::shared_ptr< craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = craft::make_client(backends);
+    ASSERT_TRUE(rg(craft::login(client, TOKEN)).has_value()); // through replica 0
+
+    ring_driver driver{512};
+
+    std::vector< uint8_t > wbuf(k_len);
+    for (std::size_t i = 0; i < wbuf.size(); ++i)
+        wbuf[i] = static_cast< uint8_t >(i * 5 + 1);
+    auto wdone = std::make_shared< std::atomic< int > >(0);
+    auto wok = std::make_shared< std::atomic< int > >(0);
+    issue_write(client, &driver.ring, 0, k_len, one_iov(wbuf), wdone, wok).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return wdone->load() == 1; }));
+    ASSERT_EQ(wok->load(), 1);
+
+    // Move member 2 to a fresh transport for the same server replica, which already holds the write: it stands in
+    // for a new replica the BMs have caught up. The set owns it too, so ~TcpReplicaSet shuts it down.
+    auto const moved = set.replicas[2]->id();
+    auto fresh = std::make_shared< CraftTcpReplica >("127.0.0.1", set.server->port(2), moved, set.server->volume_id(),
+                                                     std::chrono::milliseconds{0});
+    set.replicas.push_back(fresh);
+    ASSERT_FALSE(craft::replace_member(client, moved, fresh));
+
+    // A flush reaches the new member, whose reply shows it holds everything up to the swap point, so reads may use it.
+    auto flushed = std::make_shared< std::atomic< bool > >(false);
+    issue_flush(client, &driver.ring, flushed).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return flushed->load(); }));
+
+    set.server->set_replica_up(0, false);
+    set.server->set_replica_up(1, false); // only the swapped-in member can serve the read
+    std::vector< uint8_t > rbuf(k_len, 0);
+    auto rdone = std::make_shared< std::atomic< int > >(0);
+    auto rok = std::make_shared< std::atomic< int > >(0);
+    issue_read(client, &driver.ring, 0, k_len, one_iov(rbuf), rdone, rok).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return rdone->load() == 1; }));
+    EXPECT_EQ(rok->load(), 1) << "a full-size read reply from a swapped-in member is accepted";
+    EXPECT_EQ(rbuf, wbuf);
+
+    driver.drain_for(std::chrono::milliseconds{100});
+}
+
 // RESOLVE rides the data connection once the ring is primed. It fires from the write path's failure branch --
 // the ring thread in async mode -- so the blocking worker hop would stall the reactor; instead it parks a
 // reply slot on the pump like any data op. Drive the leader proxy directly: land dLSN 0 and 2 over the ring,

@@ -98,6 +98,10 @@ async_status craft_client::login(uint64_t client_token) {
         // (extent table on top of the data) lives in the PARSE bound instead (parse_message allows body_len a
         // margin over max_tx), so the payload stays the clean number.
         max_tx_ = lr->max_tx;
+        // Every member's transport learns the geometry, not just the one the login ran through: each sizes what it
+        // accepts from its member by it, and a member left at the default refuses a full-size read reply.
+        for (auto& h : replicas)
+            h->set_volume_geometry(lr->max_tx, lr->lba_size);
         tracker_->reset_at(lr->dLSN, lr->lba_size);
         // Install a FRESH router for this session (do NOT reset in place): a detached straggler from a prior
         // session still holds a shared_ptr to the old map (the when_quorum hook captured a copy) and may run
@@ -271,6 +275,8 @@ std::error_condition craft_client::replace_member(peer_id_t const& old_id, std::
         if (i != idx && cur->backends[i]->id() == backend->id())
             return make_error_condition(std::errc::invalid_argument);
 
+    // Before the new member is published, so its first IO already sees the volume's geometry (see login).
+    backend->set_volume_geometry(max_tx_, lba_size_);
     auto next = std::make_unique< member_set >(*cur);
     next->backends[idx] = std::move(backend);
     ++next->gens[idx];
