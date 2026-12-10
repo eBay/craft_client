@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same rings carry the new session. Whether to log in again is the driver's call (see `client.hpp`).
 
 ### Fixed
+- **A write that fails because its session ended reports `STALE_TERM`**, even when another leg failed differently.
+  With one member down as the session ended, the legs came back `[STALE_TERM, STALE_TERM, REPLICA_DOWN]` and the
+  write reported the last one, so a driver that re-establishes the session on `STALE_TERM` never did. Reads already
+  surfaced it (a fenced member's error ends the read at once).
 - **A connection never binds back to an older session term.** Ring connections now record the term they were HELO'd
   at; an op with an older term fails `STALE_TERM` without being sent, on the ring and on the blocking path alike.
   Before, a leftover op of an ended session could re-bind a blocking connection to the old term, and the server

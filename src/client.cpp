@@ -236,11 +236,17 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
 
     std::size_t refused = 0;
     std::error_condition last_err{};
+    bool fenced = false;
     for (auto const& r : *results) {
         if (r.has_value()) continue;
         last_err = r.error();
         if (deterministic_reject(r.error())) ++refused;
+        if (r.error() == make_error_condition(craft_error::STALE_TERM)) fenced = true;
     }
+    // A leg fenced by a session term the client no longer holds says the session ended: report that, not whatever
+    // another leg failed with. A driver re-establishes the session on STALE_TERM; with one member down as the session
+    // ends, the last leg's REPLICA_DOWN would hide it, and the IO would keep failing while a quorum is reachable.
+    if (fenced) last_err = make_error_condition(craft_error::STALE_TERM);
 
     bool const provably_empty = (refused == replicas.size());
     tracker_->resolve(dlsn, provably_empty ? slot_outcome::empty : slot_outcome::failed);

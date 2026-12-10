@@ -465,6 +465,24 @@ TEST(CraftClient, N3_OldSessionWriteBetweenPollAndResolutionIsRejected) {
     EXPECT_EQ(rd(*fresh, 1), v);
 }
 
+// A write that fails because its session ended reports STALE_TERM even when another leg failed differently: with the
+// last member down, the legs come back [STALE_TERM, STALE_TERM, REPLICA_DOWN]. A driver re-establishes the session
+// on STALE_TERM (ublkpp's craft disk), so an error that hid it behind REPLICA_DOWN would keep failing the IO although
+// a quorum is reachable.
+TEST(CraftClient, N3_EndedSessionWriteReportsStaleTermWithAMemberDown) {
+    auto cl = make_cluster(3);
+    auto v = page_of(0x70);
+    ASSERT_TRUE(wr(*cl.client, 1, v));
+    wait_every_leg(cl, 0);
+    auto fresh = relogin(cl, TOKEN + 1); // the first client's session ends
+
+    cl.set.replicas[2]->set_up(false); // the last leg fails REPLICA_DOWN
+    auto w = page_of(0x71);
+    auto const r = rg(cl.client->write(nullptr, blk(2), PAGE, one_iov(w)));
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), make_error_condition(craft_error::STALE_TERM));
+}
+
 // --- session establishment ---
 
 TEST(CraftClient, LoginFollowsLeaderRedirect) {
