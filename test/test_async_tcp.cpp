@@ -23,6 +23,7 @@
 #include <barrier>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -81,6 +82,14 @@ async_status issue_proxy_write(CraftTcpReplica* p, ::io_uring* q, client_hdr hdr
                                std::shared_ptr< std::atomic< int > > ok) {
     auto const r = co_await p->write(q, hdr, dlsn, addr, len, std::move(buf));
     if (r.has_value()) ok->fetch_add(1, std::memory_order_relaxed);
+    done->fetch_add(1, std::memory_order_relaxed);
+    co_return sisl::ok();
+}
+async_status issue_proxy_write_result(CraftTcpReplica* p, ::io_uring* q, client_hdr hdr, int64_t dlsn, uint64_t addr,
+                                      uint64_t len, sisl::sg_list buf,
+                                      std::shared_ptr< std::optional< result< lsn_pair > > > out,
+                                      std::shared_ptr< std::atomic< int > > done) {
+    *out = co_await p->write(q, hdr, dlsn, addr, len, std::move(buf));
     done->fetch_add(1, std::memory_order_relaxed);
     co_return sisl::ok();
 }
@@ -245,6 +254,94 @@ TEST(CraftAsyncTcp, FullSizeReadServedByASwappedInMember) {
     ASSERT_TRUE(driver.drive_until([&] { return rdone->load() == 1; }));
     EXPECT_EQ(rok->load(), 1) << "a full-size read reply from a swapped-in member is accepted";
     EXPECT_EQ(rbuf, wbuf);
+
+    driver.drain_for(std::chrono::milliseconds{100});
+}
+
+// The session ends under a live client (another client logs in; a lease logout or a stand-in looks the same to it):
+// its ring ops fail STALE_TERM. Once it is quiet -- no verb running, detached_legs() 0 -- it logs in again WITHOUT the
+// ring exiting, and the same ring carries the new session: each ring connection HELOs again at the new term. An op
+// still carrying the old term is refused on the re-bound connection and does not bind it back.
+TEST(CraftAsyncTcp, LogsInAgainOnALiveRingAfterTheSessionEnded) {
+    constexpr uint64_t k_capacity = uint64_t{64} << 20;
+    auto set = craft::make_tcp_replica_set(/*n=*/3, PAGE, k_capacity, wire::k_default_max_tx);
+    std::vector< std::shared_ptr< craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = craft::make_client(backends);
+    ASSERT_TRUE(rg(craft::login(client, TOKEN)).has_value());
+    uint64_t const old_term = craft::term(client);
+
+    // Another client's transport to the same members (the set owns its proxies, so they are shut down with it).
+    auto const members = set.server->members();
+    std::vector< std::shared_ptr< craft_replica > > other_backends;
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        peer_id_t id;
+        std::memcpy(&id, members[i].id.data(), 16);
+        auto p = std::make_shared< CraftTcpReplica >("127.0.0.1", set.server->port(i), id, set.server->volume_id(),
+                                                     std::chrono::milliseconds{0});
+        set.replicas.push_back(p);
+        other_backends.push_back(p);
+    }
+    auto other = craft::make_client(other_backends);
+
+    ring_driver driver{512};
+
+    auto const write_on_ring = [&](uint64_t blk_no, std::vector< uint8_t >& buf) {
+        auto done = std::make_shared< std::atomic< int > >(0);
+        auto ok = std::make_shared< std::atomic< int > >(0);
+        issue_write(client, &driver.ring, blk(blk_no), PAGE, one_iov(buf), done, ok).detach();
+        EXPECT_TRUE(driver.drive_until([&] { return done->load() == 1; }));
+        return ok->load() == 1;
+    };
+    auto const read_on_ring = [&](uint64_t blk_no) {
+        std::vector< uint8_t > dest(PAGE, 0xEE);
+        auto done = std::make_shared< std::atomic< int > >(0);
+        auto ok = std::make_shared< std::atomic< int > >(0);
+        issue_read(client, &driver.ring, blk(blk_no), PAGE, one_iov(dest), done, ok).detach();
+        EXPECT_TRUE(driver.drive_until([&] { return done->load() == 1; }));
+        EXPECT_EQ(ok->load(), 1);
+        return dest;
+    };
+
+    auto a = page_of(0x61);
+    ASSERT_TRUE(write_on_ring(0, a)); // binds every ring connection at the first session's term
+
+    ASSERT_TRUE(rg(craft::login(other, TOKEN + 1)).has_value()); // the first session ends
+    auto b = page_of(0x62);
+    ASSERT_TRUE(rg(craft::write(other, blk(1), PAGE, one_iov(b))).has_value());
+
+    auto c = page_of(0x63);
+    EXPECT_FALSE(write_on_ring(2, c)) << "the ended session's write is fenced";
+
+    // Quiet: the failed write's verb returned; reap what it left on the ring.
+    ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
+    ASSERT_TRUE(rg(craft::login(client, TOKEN)).has_value()) << "logs in again with the ring still bound";
+    uint64_t const new_term = craft::term(client);
+    ASSERT_GT(new_term, old_term);
+
+    // Keep-alives count as detached legs until reaped, and re-bind the connections they ride.
+    craft::drive_keepalives(client, &driver.ring);
+    EXPECT_GT(craft::detached_legs(client), 0u);
+    ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
+
+    EXPECT_TRUE(write_on_ring(2, c)) << "the same ring carries the new session";
+    EXPECT_EQ(read_on_ring(0), a);
+    EXPECT_EQ(read_on_ring(1), b) << "the other client's write is part of the volume";
+    EXPECT_EQ(read_on_ring(2), c);
+
+    // An op of the old session on a connection the new one re-bound: refused, and the connection keeps its binding.
+    auto stale = page_of(0x64);
+    auto out = std::make_shared< std::optional< result< lsn_pair > > >();
+    auto done = std::make_shared< std::atomic< int > >(0);
+    auto* p1 = set.replicas[1].get();
+    issue_proxy_write_result(p1, &driver.ring, chdr(old_term), /*dlsn=*/1000, blk(3), PAGE, one_iov(stale), out, done)
+        .detach();
+    ASSERT_TRUE(driver.drive_until([&] { return done->load() == 1; }));
+    ASSERT_TRUE(out->has_value());
+    ASSERT_FALSE((*out)->has_value());
+    EXPECT_EQ((*out)->error(), make_error_condition(craft_error::STALE_TERM));
+    auto d = page_of(0x65);
+    EXPECT_TRUE(write_on_ring(4, d)) << "the new session's ops still go through";
+    EXPECT_EQ(read_on_ring(4), d);
 
     driver.drain_for(std::chrono::milliseconds{100});
 }

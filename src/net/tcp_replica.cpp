@@ -279,6 +279,9 @@ std::optional< std::error_condition > CraftTcpReplica::ensure_bound(uint64_t ter
     // stamp that stale term on every IO and fence it. Binding is idempotent server-side, so re-HELO rebinds
     // this same connection to the new term. (A post-timeout reset drops bound_, so that path re-HELOs too.)
     if (bound_ && term == bound_term_) return std::nullopt;
+    // Never back to an older term: that is an op of a session the client has since replaced (it logged in again),
+    // and re-binding for it would have the server stamp the old term on the new session's ops.
+    if (bound_ && term < bound_term_) return make_error_condition(craft_error::STALE_TERM);
     LOGDEBUG("[peer_id: {}] sending helo, vol id {}, client token {}, term {}", boost::uuids::to_string(id_),
              fmt::format("{:02x}", fmt::join(vol_id_, "")), client_token, term);
     auto h = conn_.helo(vol_id_, client_token, term);
@@ -353,8 +356,9 @@ async_result< lsn_pair > CraftTcpReplica::write(::io_uring* q, client_hdr hdr, i
         }
     }
     // ── on-ring data path: this queue's conn, lazily HELO'd at hdr.term, sends over the caller's ring ──
+    // (ready_at: a conn bound at another term goes through bind_ring, which re-binds it after a login or fences it)
     if (auto* conn = conn_for(q)) {
-        if (!conn->ready()) {
+        if (!conn->ready_at(hdr.term)) {
             if (auto e = co_await bind_ring(*conn, hdr)) co_return std::unexpected(*e);
         }
         auto const t0 = std::chrono::steady_clock::now();
@@ -390,7 +394,7 @@ async_result< read_result > CraftTcpReplica::read(::io_uring* q, client_hdr hdr,
 
     net::read_reply reply;
     if (auto* conn = conn_for(q)) { // ── on-ring data path ──
-        if (!conn->ready()) {
+        if (!conn->ready_at(hdr.term)) {
             if (auto e = co_await bind_ring(*conn, hdr)) co_return std::unexpected(*e);
         }
         auto const t0 = std::chrono::steady_clock::now();
@@ -425,7 +429,7 @@ async_result< lsn_pair > CraftTcpReplica::keep_alive(::io_uring* q, client_hdr h
         LOGDEBUG("[PEER_ID: {}] sending ensure ready, vol id {}, client token {}, term {}",
                  boost::uuids::to_string(id_), fmt::format("{:02x}", fmt::join(vol_id_, "")), hdr.client_token,
                  hdr.term);
-        if (!conn->ready()) {
+        if (!conn->ready_at(hdr.term)) {
             if (auto e = co_await bind_ring(*conn, hdr)) co_return std::unexpected(*e);
         }
         auto const t0 = std::chrono::steady_clock::now();
@@ -450,7 +454,7 @@ async_result< resolution_result > CraftTcpReplica::request_resolution(::io_uring
     // must not hop to a blocking round-trip. A round is slow leader work, but the pump demuxes replies by
     // request_id, so the parked leg costs the data ops in flight nothing.
     if (auto* conn = conn_for(q)) {
-        if (!conn->ready()) {
+        if (!conn->ready_at(hdr.term)) {
             if (auto e = co_await bind_ring(*conn, hdr)) co_return std::unexpected(*e);
         }
         auto r = co_await conn->resolve(upto, hdr.commit_lsn, hdr.all_committed_lsn);

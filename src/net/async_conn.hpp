@@ -67,8 +67,9 @@ public:
     craft_async_conn& operator=(craft_async_conn const&) = delete;
 
     // Lazy connect + arm the recv pump + AUTH (if a credential) + HELO(vol, token, term), on the ring. Idempotent while
-    // ready; after a fault the fd was dropped, so this reconnects. A follower/leader distinction is irrelevant here --
-    // HELO binds this data fd to the already-established session by term.
+    // ready at the same term; after a fault the fd was dropped, so this reconnects. A follower/leader distinction is
+    // irrelevant here -- HELO binds this data fd to the already-established session by term. A newer term (a login
+    // since) HELOs again on the live socket; an older one fails helo_rejected with STALE_TERM and changes nothing.
     sisl::async::light_task< std::expected< void, net_error > > ensure_ready(std::array< uint8_t, 16 > const& vol,
                                                                              uint64_t token, uint64_t term);
 
@@ -90,6 +91,8 @@ public:
                                                                                  int64_t all_committed_lsn);
 
     bool ready() const noexcept { return ready_; }
+    // Ready and bound at `term`: the op can go out as is. Otherwise ensure_ready connects, re-binds or fences it.
+    bool ready_at(uint64_t term) const noexcept { return ready_ && bound_term_ == term; }
     // The status of the HELO that failed ensure_ready with net_error::helo_rejected.
     wire::status helo_rejection() const noexcept { return helo_rejection_; }
 
@@ -179,6 +182,13 @@ private:
     sisl::async::light_task< std::expected< void, net_error > > authenticate(std::array< uint8_t, 16 > const& vol);
     // Why an op at `term` that did not get to connect itself has no connection.
     net_error not_ready_reason(uint64_t term) const noexcept;
+    // End a connect or re-bind: clear connecting_, resume the ops parked behind it, and pass `r` through.
+    std::expected< void, net_error > end_connect(std::expected< void, net_error > r);
+    // An op at `term` below the bound one: record a STALE_TERM refusal for it and return helo_rejected.
+    net_error fence_older(uint64_t term) noexcept;
+    // HELO again on the live socket at a newer `term` (the client logged in again); see ensure_ready.
+    sisl::async::light_task< std::expected< void, net_error > > rebind(std::array< uint8_t, 16 > const& vol,
+                                                                       uint64_t token, uint64_t term);
 
     // socket() + async IORING_OP_CONNECT on the ring; sets fd_. Returns 0 on success, <0 (-errno) on failure.
     sisl::async::light_task< int > ring_connect();
@@ -211,6 +221,7 @@ private:
     uint64_t conn_gen_{0};     // bumped for every new socket: a stale op's teardown must not close a newer one
     send_fault_fn send_fault_; // test seam only (set_send_fault_for_test)
     bool ready_{false};
+    uint64_t bound_term_{0}; // the session term the last successful HELO presented; meaningful while ready_
     bool stopping_{false};
     bool connecting_{false};
     std::vector< std::coroutine_handle<> > connect_waiters_; // ops parked while the first connects

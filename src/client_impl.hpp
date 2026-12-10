@@ -67,6 +67,8 @@ public:
     uint64_t capacity() const { return capacity_; }
     uint32_t max_tx() const { return max_tx_; }
     uint64_t term() const { return term_; }
+    // Replica ops a verb left running after it returned: write legs past the quorum and keep_alives. See client.hpp.
+    std::size_t detached_legs() const { return legs_->load(std::memory_order_acquire); }
     uint64_t client_token() const { return client_token_; }
     int64_t commit_lsn() const { return tracker_->frontier(); }
     int64_t read_horizon() const { return tracker_->read_horizon(); }
@@ -134,6 +136,32 @@ private:
     // and may finish after the client is destroyed. The leg captures a copy, so a late completion writes into
     // a still-alive (orphaned) map rather than a freed one -- the same discipline the transport uses.
     std::shared_ptr< read_route_map > route_{std::make_shared< read_route_map >()};
+    // Counts write legs and keep_alives from their start to their end (leg_count), so a driver can tell that nothing
+    // of the client's is still on its rings before it logs in again. Shared: a detached leg may outlive the client.
+    std::shared_ptr< std::atomic< std::size_t > > legs_{std::make_shared< std::atomic< std::size_t > >(0)};
+};
+
+// One counted leg: taken where the leg is created, so the count covers it before the verb that started it returns,
+// and released when the leg ends (done(), or the frame's destruction if it never ran). Move-only: the coroutine frame
+// takes it over from the call site.
+class leg_count {
+public:
+    explicit leg_count(std::shared_ptr< std::atomic< std::size_t > > c) : c_{std::move(c)} {
+        c_->fetch_add(1, std::memory_order_relaxed);
+    }
+    leg_count(leg_count&& o) noexcept : c_{std::move(o.c_)} {}
+    leg_count& operator=(leg_count&&) = delete;
+    leg_count(leg_count const&) = delete;
+    leg_count& operator=(leg_count const&) = delete;
+    ~leg_count() { done(); }
+    // release: the leg's last effect (its router updates) happens-before a reader that sees the count drop.
+    void done() noexcept {
+        if (c_) c_->fetch_sub(1, std::memory_order_release);
+        c_.reset();
+    }
+
+private:
+    std::shared_ptr< std::atomic< std::size_t > > c_;
 };
 
 } // namespace craft

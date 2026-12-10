@@ -10,7 +10,7 @@ required_conan_version = ">=1.60.0"
 
 class CraftClientConan(ConanFile):
     name = "craft_client"
-    version = "0.8.4"
+    version = "0.9.0"
 
     description = (
         "CRAFT reference client + wire protocol -- transport-agnostic, HomeStore-free"

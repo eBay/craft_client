@@ -288,12 +288,23 @@ craft_async_conn::round_trip(wire::op o, std::span< uint8_t const > op_hdr, std:
 
 sisl::async::light_task< std::expected< void, net_error > >
 craft_async_conn::ensure_ready(std::array< uint8_t, 16 > const& vol, uint64_t token, uint64_t term) {
-    if (ready_) co_return std::expected< void, net_error >{};
+    // A live connection is bound to the session term its HELO presented, and the server stamps that term on every op
+    // it carries. A newer term (the client logged in again) re-binds the connection before the op goes out; an older
+    // one (an op of a session the client has since replaced) is fenced here and never re-binds it backwards.
+    if (ready_) {
+        if (term == bound_term_) co_return std::expected< void, net_error >{};
+        if (term < bound_term_) co_return std::unexpected(fence_older(term));
+        co_return co_await rebind(vol, token, term);
+    }
     if (auth_rejected_) co_return std::unexpected(*auth_rejected_);
     if (connecting_) {
-        // Another op is establishing the connection (QD>1); park until it finishes, then re-check.
+        // Another op is establishing (or re-binding) the connection (QD>1); park until it finishes, then re-check.
         co_await connect_awaitable{this};
-        if (ready_) co_return std::expected< void, net_error >{};
+        if (ready_) {
+            if (term == bound_term_) co_return std::expected< void, net_error >{};
+            if (term < bound_term_) co_return std::unexpected(fence_older(term));
+            co_return co_await rebind(vol, token, term);
+        }
         co_return std::unexpected(not_ready_reason(term));
     }
     if (cred_ && !auth_client::usable(cred_->username, cred_->password)) {
@@ -306,15 +317,7 @@ craft_async_conn::ensure_ready(std::array< uint8_t, 16 > const& vol, uint64_t to
     connecting_ = true;
     helo_rejection_ = wire::status::ok;
 
-    // Clears connecting_ and resumes every op that parked behind us, then yields `r` as our own result.
-    auto finish = [this](std::expected< void, net_error > r) {
-        connecting_ = false;
-        auto waiters = std::move(connect_waiters_);
-        connect_waiters_.clear();
-        for (auto h : waiters)
-            if (h) h.resume();
-        return r;
-    };
+    auto finish = [this](std::expected< void, net_error > r) { return end_connect(std::move(r)); };
 
     // A prior fault parked the pump at final_suspend; reclaim it before reconnecting.
     if (pump_) {
@@ -367,7 +370,61 @@ craft_async_conn::ensure_ready(std::array< uint8_t, 16 > const& vol, uint64_t to
         co_return finish(std::unexpected(net_error::helo_rejected));
     }
     ready_ = true;
+    bound_term_ = term;
     LOGTRACE("craft_async_conn[{}:{}] ready (HELO'd at term={}, client_token=)", host_, port_, term, token);
+    co_return finish(std::expected< void, net_error >{});
+}
+
+std::expected< void, net_error > craft_async_conn::end_connect(std::expected< void, net_error > r) {
+    // Clears connecting_ and resumes every op that parked behind us, then yields `r` as our own result.
+    connecting_ = false;
+    auto waiters = std::move(connect_waiters_);
+    connect_waiters_.clear();
+    for (auto h : waiters)
+        if (h) h.resume();
+    return r;
+}
+
+net_error craft_async_conn::fence_older(uint64_t term) noexcept {
+    // Reported like the server's own refusal of a HELO at that term: STALE_TERM to the op. Nothing was sent.
+    helo_rejection_ = wire::status::stale_term;
+    helo_rejected_term_ = term;
+    return net_error::helo_rejected;
+}
+
+sisl::async::light_task< std::expected< void, net_error > >
+craft_async_conn::rebind(std::array< uint8_t, 16 > const& vol, uint64_t token, uint64_t term) {
+    // HELO again on the live socket, so the ops behind it carry `term`. The caller has let every op of the old term
+    // finish (client.hpp, re-login), so none is in flight here to be stamped with the new term by mistake. Ops that
+    // arrive meanwhile park as for a connect: ready_ is down until the reply. The pump stays armed and demuxes the
+    // reply like any other.
+    connecting_ = true;
+    ready_ = false;
+    helo_rejection_ = wire::status::ok;
+    auto finish = [this](std::expected< void, net_error > r) { return end_connect(std::move(r)); };
+    wire::helo_req req{vol, token, term};
+    auto reply = co_await round_trip(wire::op::helo, as_bytes(req), {});
+    if (!reply) {
+        drop_fd();
+        co_return finish(std::unexpected(reply.error()));
+    }
+    auto parsed = wire::parse_message(*reply, max_tx_);
+    if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::helo_rsp)) {
+        drop_fd();
+        co_return finish(std::unexpected(net_error::malformed));
+    }
+    if (static_cast< wire::status >(parsed->hdr.status) != wire::status::ok) {
+        // The server may have unbound the socket; drop it, as a rejected first HELO does.
+        LOGDEBUG("craft_async_conn[{}:{}] re-HELO rejected (status={}) at term={} (was {})", host_, port_,
+                 static_cast< int >(parsed->hdr.status), term, bound_term_);
+        drop_fd();
+        helo_rejection_ = static_cast< wire::status >(parsed->hdr.status);
+        helo_rejected_term_ = term;
+        co_return finish(std::unexpected(net_error::helo_rejected));
+    }
+    ready_ = true;
+    LOGDEBUG("craft_async_conn[{}:{}] re-bound from term={} to term={}", host_, port_, bound_term_, term);
+    bound_term_ = term;
     co_return finish(std::expected< void, net_error >{});
 }
 

@@ -397,7 +397,9 @@ Also outstanding, in rough order:
   `mem_craft_replica.cpp`), and server-side **resync** (`SyncRSCommitLSN`) that makes the recovery erase above
   effective -- both are server/peer concerns, not client work (failed writes are resolved at the next login,
   see *A non-ack is not one thing*);
-- re-login on `STALE_TERM`;
+- re-login on `STALE_TERM` is the driver's: the client supports logging in again on live rings once it is quiet
+  (`detached_legs`, see `client.hpp`), and ring connections HELO again at the new term. Holding IO, deciding
+  whether to take the volume back, and re-issuing the held IO are ublkpp's craft disk;
 - the client-side all-zero scan that picks the CRAFT zero-write form (the server does not re-scan a data
   write), plus ublk `DISCARD` / `WRITE_ZEROES` → a CRAFT zero write (empty `sg_list`);
 - reply-side fault injection. The wire models the request leg only: `plan_delivery` conflates the round trip
