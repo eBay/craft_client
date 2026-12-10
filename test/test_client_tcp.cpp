@@ -163,6 +163,24 @@ TEST(CraftClientTcp, N3_FailedWriteStaysUnresolvedDuringSessionOverTcp) {
     EXPECT_EQ(tc.set.server->journal_slots(1), 1u) << "no mid-session round copied the slot";
 }
 
+// A volume whose max_tx is above the 512 KiB default (block_mgr2 advertises 1 MiB): a full-size read on the blocking
+// tier (no ring) carries the payload plus its extent table, so it parses only if the connection is bounded by the
+// volume's geometry, not the default.
+TEST(CraftClientTcp, N3_FullSizeBlockingReadAboveTheDefaultMaxTx) {
+    constexpr uint32_t k_max_tx = 1024 * 1024;
+    auto set = craft::make_tcp_replica_set(3, PAGE, /*capacity=*/uint64_t{1} << 30, k_max_tx);
+    std::vector< std::shared_ptr< craft::craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = std::make_shared< craft::craft_client >(std::move(backends), /*leader=*/0);
+    ASSERT_TRUE(rg(client->login(TOKEN)).has_value());
+    ASSERT_EQ(client->max_tx(), k_max_tx);
+
+    std::vector< uint8_t > buf(k_max_tx);
+    for (std::size_t i = 0; i < buf.size(); ++i)
+        buf[i] = static_cast< uint8_t >(i * 13 + 7);
+    ASSERT_TRUE(wr(*client, 0, buf));
+    EXPECT_EQ(rd(*client, 0, k_max_tx / PAGE), buf);
+}
+
 // Two replicas taken fully down fail their reads with REPLICA_DOWN over the wire; the client routes the read
 // around them to the one holder still up.
 TEST(CraftClientTcp, N3_DownReplicasRoutedAroundOnRead) {

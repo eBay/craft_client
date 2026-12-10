@@ -269,6 +269,10 @@ std::error_condition CraftTcpReplica::on_net_fault(net::net_error e) {
 
 std::optional< std::error_condition > CraftTcpReplica::ensure_bound(uint64_t term, uint64_t client_token) {
     if (auto e = ensure_connected()) return e;
+    // Every blocking op passes here on the session-mgr thread, the only one that touches conn_: size what it parses
+    // by the volume's geometry (set_volume_geometry may have run on another thread since), so a full-size read reply
+    // above the default payload parses.
+    conn_.set_body_max(wire::framed_body_max(max_tx_.load(), lba_.load()));
     // Re-HELO whenever the requested term differs from what this connection is bound at -- not just on the first
     // IO. A logout+relogin bumps the session term (leader run_login: ++term_), and the wire carries no per-op
     // term (it is a connection constant), so a connection still bound at the old term would have the server
