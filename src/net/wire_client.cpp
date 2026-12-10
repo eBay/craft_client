@@ -25,11 +25,9 @@
 namespace craft::net {
 
 namespace {
-// Bound the recv at the framed BODY max for the default payload at the smallest block size (512 B) -- the worst
-// case for the extent-descriptor table a read reply lays down on top of the data -- so a full-payload read parses
-// regardless of the volume's lba. max_tx itself (the payload) is the clean 512 KiB; the transport carries more.
-// This reference client assumes the default payload (a real volume conveys its own via login).
-constexpr uint32_t k_max_tx = wire::framed_body_max(wire::k_default_max_tx, 512);
+// Replies are bounded by body_max_ (set_body_max): the volume's framed BODY max once the owner knows its geometry,
+// and until then the default payload at the smallest block size (512 B) -- the worst case for the extent table a read
+// reply lays down on top of the data -- so a full default-size read parses regardless of the volume's lba.
 
 template < class T >
 std::span< uint8_t const > as_bytes(T const& v) {
@@ -55,17 +53,17 @@ std::expected< void, net_error > wire_client::authenticate(std::array< uint8_t, 
     std::vector< uint8_t > out;
     wire::frame_message(out, wire::op::auth_start, 0, next_rid_++, ac->start_header(), ac->start_body());
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
-    auto msg = conn_.recv_message(k_max_tx, timeout);
+    auto msg = conn_.recv_message(body_max_, timeout);
     if (!msg) return std::unexpected(msg.error());
-    auto const proof = ac->on_challenge(*msg, k_max_tx);
+    auto const proof = ac->on_challenge(*msg, body_max_);
     if (!proof) return std::unexpected(proof.error());
 
     out.clear();
     wire::frame_message(out, wire::op::auth_proof, 0, next_rid_++, as_bytes(*proof), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
-    msg = conn_.recv_message(k_max_tx, timeout);
+    msg = conn_.recv_message(body_max_, timeout);
     if (!msg) return std::unexpected(msg.error());
-    return ac->on_result(*msg, k_max_tx);
+    return ac->on_result(*msg, body_max_);
 }
 
 std::expected< login_result, net_error > wire_client::login(std::array< uint8_t, 16 > const& volume_id,
@@ -75,9 +73,9 @@ std::expected< login_result, net_error > wire_client::login(std::array< uint8_t,
     wire::frame_message(out, wire::op::login, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::login_rsp))
         return std::unexpected(net_error::malformed);
 
@@ -104,9 +102,9 @@ std::expected< wire::status, net_error > wire_client::helo(std::array< uint8_t, 
     wire::frame_message(out, wire::op::helo, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::helo_rsp))
         return std::unexpected(net_error::malformed);
     auto const st = static_cast< wire::status >(parsed->hdr.status);
@@ -120,9 +118,9 @@ std::expected< wire::status, net_error > wire_client::logout() {
     wire::frame_message(out, wire::op::logout, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::logout_rsp))
         return std::unexpected(net_error::malformed);
     return static_cast< wire::status >(parsed->hdr.status);
@@ -136,9 +134,9 @@ std::expected< lsn_reply, net_error > wire_client::write(int64_t dlsn, uint64_t 
     wire::frame_message(out, wire::op::write, 0, next_rid_++, as_bytes(req), data); // data is the body
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::write_rsp))
         return std::unexpected(net_error::malformed);
 
@@ -156,9 +154,9 @@ std::expected< read_reply, net_error > wire_client::read(int64_t read_lsn, uint6
     wire::frame_message(out, wire::op::read, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::read_rsp))
         return std::unexpected(net_error::malformed);
 
@@ -192,9 +190,9 @@ std::expected< lsn_reply, net_error > wire_client::keep_alive(int64_t commit_lsn
     wire::frame_message(out, wire::op::keepalive, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::keepalive_rsp))
         return std::unexpected(net_error::malformed);
 
@@ -209,9 +207,9 @@ std::expected< resolve_reply, net_error > wire_client::resolve(int64_t upto, int
     wire::frame_message(out, wire::op::resolve, 0, next_rid_++, as_bytes(req), {});
     if (!conn_.send_all(out)) return std::unexpected(net_error::send);
 
-    auto msg = conn_.recv_message(k_max_tx, op_timeout_);
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
     if (!msg) return std::unexpected(msg.error());
-    auto parsed = wire::parse_message(*msg, k_max_tx);
+    auto parsed = wire::parse_message(*msg, body_max_);
     if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::resolve_rsp))
         return std::unexpected(net_error::malformed);
 

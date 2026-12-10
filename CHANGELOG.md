@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Fixed
+- **A full-size blocking read above the default payload no longer fails.** The blocking connection parsed replies with
+  a fixed bound sized for a 512 KiB payload at 512 B blocks. On a volume with a larger `max_tx` (block_mgr2 advertises
+  1 MiB), a read over 512 KiB without a ring was refused as malformed by every member and failed `NO_QUORUM`. The
+  bound now follows the volume's geometry (`wire_client::set_body_max`, set before each op), never below the old one.
+  Production reads go on the ring; this path runs only for a call without a ring or past 64 queues per member.
 - **A full-size read reply from a member the login did not run through no longer drops the connection.** Only the
   member the client logged in through learned the volume's `max_tx` and block size from `login_rsp`; every other
   member's ring connections parsed replies with the default payload (512 KiB) and no room for a read reply's extent

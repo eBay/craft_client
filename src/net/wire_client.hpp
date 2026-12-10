@@ -27,6 +27,7 @@
 // Still blocking submit-and-wait and one connection == one session; the send_all / recv_message interface is
 // what stays as the async model swaps craft_conn's internals.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -133,12 +134,18 @@ public:
     // Bound the wait on every reply. 0 (default) blocks forever. On a timeout an op returns
     // net_error::timed_out, and the connection is left needing a reset (the proxy above reconnects).
     void set_op_timeout(std::chrono::milliseconds t) { op_timeout_ = t; }
+    // The largest reply BODY this connection parses: the volume's framed bound (wire::framed_body_max of its max_tx
+    // and block size), never below the default. Until set, the default payload at 512 B blocks. Not thread-safe:
+    // set it where the connection is used.
+    void set_body_max(uint32_t body_max) noexcept { body_max_ = std::max(body_max, k_default_body_max); }
+    static constexpr uint32_t k_default_body_max = wire::framed_body_max(wire::k_default_max_tx, 512);
 
 private:
     craft_conn conn_;
     uint64_t term_ = 0;
     uint16_t next_rid_ = 1;
     std::chrono::milliseconds op_timeout_{0};
+    uint32_t body_max_ = k_default_body_max;
 };
 
 } // namespace craft::net
