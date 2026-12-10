@@ -217,6 +217,11 @@ TEST(CraftAsyncTcp, FullSizeReadServedByASwappedInMember) {
     issue_write(client, &driver.ring, 0, k_len, one_iov(wbuf), wdone, wok).detach();
     ASSERT_TRUE(driver.drive_until([&] { return wdone->load() == 1; }));
     ASSERT_EQ(wok->load(), 1);
+    // The write returned at quorum; its leg to member 2 may still be running. A flush's keep_alive to member 2 rides
+    // the same connection behind it, so once the flush returns member 2 holds the write and has committed it.
+    auto pre = std::make_shared< std::atomic< bool > >(false);
+    issue_flush(client, &driver.ring, pre).detach();
+    ASSERT_TRUE(driver.drive_until([&] { return pre->load(); }));
 
     // Move member 2 to a fresh transport for the same server replica, which already holds the write: it stands in
     // for a new replica the BMs have caught up. The set owns it too, so ~TcpReplicaSet shuts it down.
