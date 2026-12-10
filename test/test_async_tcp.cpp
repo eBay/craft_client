@@ -344,6 +344,7 @@ TEST(CraftAsyncTcp, LogsInAgainOnALiveRingAfterTheSessionEnded) {
     EXPECT_EQ(read_on_ring(2), c);
 
     // An op of the old session on a connection the new one re-bound: refused, and the connection keeps its binding.
+    auto const accepted_before = set.server->connections_accepted(); // every connection is up by now
     auto stale = page_of(0x64);
     auto out = std::make_shared< std::optional< result< lsn_pair > > >();
     auto done = std::make_shared< std::atomic< int > >(0);
@@ -355,13 +356,14 @@ TEST(CraftAsyncTcp, LogsInAgainOnALiveRingAfterTheSessionEnded) {
     ASSERT_FALSE((*out)->has_value());
     EXPECT_EQ((*out)->error(), make_error_condition(craft_error::STALE_TERM));
     // The refused op sent nothing and left the connection bound at the new term: member 1 journals the next write
-    // over it. Re-binding it for the old term would have had the server reject that HELO and the socket dropped, so
-    // member 1's leg of this write would fail.
+    // over it. Re-binding it for the old term would have had the server reject that HELO and drop the socket.
     auto const slots_before = set.server->journal_slots(1);
     auto d = page_of(0x65);
     EXPECT_TRUE(write_on_ring(4, d)) << "the new session's ops still go through";
     ASSERT_TRUE(driver.drive_until([&] { return craft::detached_legs(client) == 0; }));
-    EXPECT_EQ(set.server->journal_slots(1), slots_before + 1) << "member 1 took it on the same connection";
+    EXPECT_EQ(set.server->journal_slots(1), slots_before + 1) << "member 1 took it";
+    // And on the same connection: a dropped socket would fail member 1's leg above, or be replaced by a new one here.
+    EXPECT_EQ(set.server->connections_accepted(), accepted_before) << "no connection was dropped and reopened";
     EXPECT_EQ(read_on_ring(4), d);
 
     driver.drain_for(std::chrono::milliseconds{100});
