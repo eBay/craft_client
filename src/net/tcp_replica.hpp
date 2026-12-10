@@ -98,6 +98,7 @@ public:
     async_result< resolution_result > request_resolution(::io_uring* q, client_hdr hdr, int64_t upto) override;
 
     peer_id_t id() const override { return id_; }
+    void set_volume_geometry(uint32_t max_tx, uint32_t lba_size) override;
 
     // ── wire round-trip accounting (DIAGNOSTIC) ──
     // Wraps exactly the on-ring request->reply await: submit the SQE, wait for the pump to demux the reply.
@@ -177,10 +178,12 @@ private:
     std::array< queue_slot, k_max_queues > slots_;
     std::atomic< std::size_t > n_slots_{0};
     std::mutex slots_mu_; // guards the append only; the steady-state IO path never takes it
-    uint32_t max_tx_{
-        wire::k_default_max_tx}; // the volume max transfer PAYLOAD; a safe ceiling until login learns it from login_rsp
-    uint32_t lba_{0};            // the volume block size (login_rsp); with max_tx_ it sizes the on-ring parse bound
-                                 // (wire::framed_body_max: payload + a read reply's extent table)
+    // The volume max transfer PAYLOAD and block size: from this member's own login_rsp, or handed over by the client
+    // (set_volume_geometry) when the login ran through another member. Together they size a ring connection's parse
+    // bound (framed_body_max); until then the bound is the default payload with no room for a read reply's extent
+    // table. Atomic: set on the client's login thread, read where a ring first opens its connection.
+    std::atomic< uint32_t > max_tx_{wire::k_default_max_tx};
+    std::atomic< uint32_t > lba_{0};
     rt_stat rt_read_, rt_write_, rt_keepalive_; // wire round-trip, per op class (see rt_stat)
 
     bool connected_{false};

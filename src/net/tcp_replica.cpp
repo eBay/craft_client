@@ -132,8 +132,8 @@ net::craft_async_conn* CraftTcpReplica::conn_for(::io_uring* q) {
     if (m == k_max_queues) return nullptr; // table full: this queue degrades to the blocking path
     auto& s = slots_[m];
     s.ring = q;
-    s.conn = std::make_unique< net::craft_async_conn >(host_, port_, wire::framed_body_max(max_tx_, lba_), q,
-                                                       cred_ ? &*cred_ : nullptr);
+    s.conn = std::make_unique< net::craft_async_conn >(host_, port_, wire::framed_body_max(max_tx_.load(), lba_.load()),
+                                                       q, cred_ ? &*cred_ : nullptr);
 #ifndef NDEBUG
     s.owner = std::this_thread::get_id();
 #endif
@@ -285,6 +285,11 @@ std::optional< std::error_condition > CraftTcpReplica::ensure_bound(uint64_t ter
     return std::nullopt;
 }
 
+void CraftTcpReplica::set_volume_geometry(uint32_t max_tx, uint32_t lba_size) {
+    if (max_tx) max_tx_.store(max_tx);
+    if (lba_size) lba_.store(lba_size);
+}
+
 // ── client-facing ──
 
 async_result< LoginResult > CraftTcpReplica::login(uint64_t client_token) {
@@ -293,15 +298,14 @@ async_result< LoginResult > CraftTcpReplica::login(uint64_t client_token) {
     if (auto e = ensure_connected()) co_return std::unexpected(*e);
     auto r = conn_.login(vol_id_, client_token); // LOGIN names the volume, exactly as HELO does
     if (!r) co_return std::unexpected(on_net_fault(r.error()));
-    if (r->max_tx) max_tx_ = r->max_tx;  // the volume's max transfer PAYLOAD (login_rsp)
-    if (r->lba_size) lba_ = r->lba_size; // block size; with max_tx_ it sizes the on-ring parse bound (framed_body_max)
+    set_volume_geometry(r->max_tx, r->lba_size); // a redirect carries none; set_volume_geometry keeps what it had
 
     if (r->term > 0) { // a successful login binds this (leader) connection at its term; a redirect does not
         bound_ = true;
         bound_term_ = r->term;
     }
     LOGINFO("[peer_id: {}] received login response from the server, client_token {}, max_tx {}, lba_size {}, term {}",
-            boost::uuids::to_string(id_), client_token, max_tx_, lba_, bound_term_);
+            boost::uuids::to_string(id_), client_token, max_tx_.load(), lba_.load(), bound_term_);
     LoginResult out;
     out.dLSN = r->dlsn;
     out.term = r->term;

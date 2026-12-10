@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+- **A full-size read reply from a member the login did not run through no longer drops the connection.** Only the
+  member the client logged in through learned the volume's `max_tx` and block size from `login_rsp`; every other
+  member's ring connections parsed replies with the default payload (512 KiB) and no room for a read reply's extent
+  table. A read of `max_tx` bytes served by such a member was refused as malformed framing: the connection was reset,
+  its pending ops failed, and the read moved on to another member. With the login member down, every full-size read
+  failed `NO_QUORUM` (EIO). The client now hands the login's geometry to every member (`craft_replica::
+  set_volume_geometry`), and to a member `replace_member` swaps in. Found by block_hammer's `resync_kill_under_io`.
+
 ### Added
 - **A poll reply says how long since the responder last heard from the client.** `poll_reply::client_quiet_ms`
   (wire: `get_rs_commit_lsn_rsp::flags` bit `k_poll_rsp_client_quiet` and `client_quiet_ms`, in bytes that were

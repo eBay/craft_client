@@ -108,6 +108,13 @@ public:
     // This replica's endpoint id (for routing / membership).
     virtual peer_id_t id() const = 0;
 
+    // The volume's geometry, as a login reported it: the max transfer PAYLOAD and the block size. The client
+    // logs in through ONE member, so it hands the result to every member (and to one replace_member swaps in)
+    // before any IO: a transport sizes what it accepts from this member by it (a full-size read reply is the
+    // payload plus its extent table, wire::framed_body_max). Called before the member's first IO and never
+    // concurrently with it. A transport that needs no geometry ignores it.
+    virtual void set_volume_geometry(uint32_t /*max_tx*/, uint32_t /*lba_size*/) {}
+
     // NOTE: the peer-facing verbs (get_lsns / get_rs_commit_lsn / fetch_data / truncate) deliberately do NOT live
     // here. Their caller is a REPLICA applying a RAFT entry, not a client -- see craft_peer.hpp.
 };
