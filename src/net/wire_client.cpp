@@ -184,6 +184,21 @@ std::expected< read_reply, net_error > wire_client::read(int64_t read_lsn, uint6
     return reply;
 }
 
+std::expected< wire::status, net_error > wire_client::swap_point(int64_t j, int64_t commit_lsn,
+                                                                 int64_t all_committed_lsn) {
+    wire::swap_point_req req{{commit_lsn, all_committed_lsn}, j};
+    std::vector< uint8_t > out;
+    wire::frame_message(out, wire::op::swap_point, 0, next_rid_++, as_bytes(req), {});
+    if (!conn_.send_all(out)) return std::unexpected(net_error::send);
+
+    auto msg = conn_.recv_message(body_max_, op_timeout_);
+    if (!msg) return std::unexpected(msg.error());
+    auto parsed = wire::parse_message(*msg, body_max_);
+    if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::swap_point_rsp))
+        return std::unexpected(net_error::malformed);
+    return static_cast< wire::status >(parsed->hdr.status);
+}
+
 std::expected< lsn_reply, net_error > wire_client::keep_alive(int64_t commit_lsn, int64_t all_committed_lsn) {
     wire::keepalive_req req{{commit_lsn, all_committed_lsn}};
     std::vector< uint8_t > out;

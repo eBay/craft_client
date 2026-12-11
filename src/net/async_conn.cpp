@@ -477,6 +477,17 @@ craft_async_conn::keep_alive(int64_t commit_lsn, int64_t all_committed_lsn) {
     co_return lsn_reply{static_cast< wire::status >(parsed->hdr.status), ka.commit_lsn, ka.last_append_lsn};
 }
 
+sisl::async::light_task< std::expected< wire::status, net_error > >
+craft_async_conn::swap_point(int64_t j, int64_t commit_lsn, int64_t all_committed_lsn) {
+    wire::swap_point_req req{{commit_lsn, all_committed_lsn}, j};
+    auto reply = co_await round_trip(wire::op::swap_point, as_bytes(req), {});
+    if (!reply) co_return std::unexpected(reply.error());
+    auto parsed = wire::parse_message(*reply, max_tx_);
+    if (!parsed || parsed->hdr.op != static_cast< uint8_t >(wire::op::swap_point_rsp))
+        co_return std::unexpected(net_error::malformed);
+    co_return static_cast< wire::status >(parsed->hdr.status);
+}
+
 sisl::async::light_task< std::expected< read_reply, net_error > >
 craft_async_conn::read(int64_t read_lsn, uint64_t addr, uint64_t len, std::span< uint8_t > dest, int64_t commit_lsn,
                        int64_t all_committed_lsn) {

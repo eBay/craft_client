@@ -360,6 +360,8 @@ public:
     // because the floor J already requires the new member to hold everything up to J itself.
     void begin_replace(std::size_t idx, uint64_t gen) {
         std::lock_guard< std::mutex > fg{fold_mu_};
+        // A swap point still due belongs to the backend replaced now: the new one gets its own (finish_replace).
+        swap_due_[idx].store(0, std::memory_order_release);
         gen_[idx].store(gen, std::memory_order_release);
         floor_[idx].store(kNever, std::memory_order_release);
         synced_[idx].store(k_unsynced, std::memory_order_release);
@@ -369,6 +371,38 @@ public:
     }
     void finish_replace(std::size_t idx, int64_t J) {
         floor_[idx].store(std::max(J, login_dlsn_), std::memory_order_release);
+        swap_due_[idx].store(J + 2, std::memory_order_release); // delivered to the new member next (swap_point_due)
+    }
+    // The swap point J still to deliver to the member in slot `idx` (craft_replica::swap_point), if any: set by
+    // finish_replace or by a login (swap_points_due_at), cleared once the member took it.
+    std::optional< int64_t > swap_point_due(std::size_t idx, uint64_t gen) const {
+        if (gen != gen_[idx].load(std::memory_order_acquire)) return std::nullopt;
+        auto const v = swap_due_[idx].load(std::memory_order_acquire);
+        return v == 0 ? std::nullopt : std::optional< int64_t >{v - 2};
+    }
+    // Under fold_mu_, as begin_replace() is: an older backend's acknowledgement can't pass the generation check, then
+    // clear a newer backend's swap point (the same J, with no write between the two replacements).
+    void swap_point_delivered(std::size_t idx, uint64_t gen, int64_t J) {
+        std::lock_guard< std::mutex > fg{fold_mu_};
+        if (gen != gen_[idx].load(std::memory_order_acquire)) return;
+        int64_t due = J + 2;
+        swap_due_[idx].compare_exchange_strong(due, 0, std::memory_order_acq_rel);
+    }
+    // Whether any member still waits for its swap point: a write then drives the keep_alives that deliver it.
+    bool any_swap_point_due() const {
+        for (std::size_t i = 0; i < n_; ++i)
+            if (swap_due_[i].load(std::memory_order_acquire) != 0) return true;
+        return false;
+    }
+    // At login, after reset(): every member's swap point is the login's L. The session's first dLSN is L + 1, and a
+    // write loads the member set after it reserves, so every dLSN above L reaches every member of the set. That
+    // covers a member the client never told (a new process, or a swap OM recorded while the client was down) and
+    // one a previous session's swap point never reached: a member that joined empty must hold everything up to L
+    // anyway, and if L is below an older J the login dropped everything above L. A member that didn't join empty
+    // just acknowledges.
+    void swap_points_due_at(int64_t L) {
+        for (std::size_t i = 0; i < n_; ++i)
+            swap_due_[i].store(L + 2, std::memory_order_release);
     }
     uint64_t generation(std::size_t idx) const { return gen_[idx].load(std::memory_order_acquire); }
     // After reset(): adopt the generation the client's member set holds for slot `idx` (it survives re-login).
@@ -440,6 +474,8 @@ private:
         floor_{}; // per member: synced_ must reach this to serve reads (L; J after a mid-session replace)
     std::array< std::atomic< uint64_t >, k_max_members >
         gen_{}; // per member: generation of the backend in this slot; replies from older generations are ignored
+    std::array< std::atomic< int64_t >, k_max_members >
+        swap_due_{}; // per member: J + 2 while the swap point J is undelivered (0: none); see swap_point_due
     // Per member: 0 = free, else (generation + 1) of the backend whose leg is outstanding.
     std::array< std::atomic< uint64_t >, k_max_members >
         ka_inflight_{}; // per member: a keep_alive is outstanding (the one-per-leg collapse)

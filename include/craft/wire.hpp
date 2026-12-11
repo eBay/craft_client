@@ -89,7 +89,11 @@ enum class op : uint8_t {
     auth_challenge = 22,
     auth_proof = 23,
     auth_result = 24,
-    k_max_op = 24, // highest allocated opcode
+    // The client swapped this member in (replace_member) at dLSN J: a member that joined empty holds no slot at or
+    // below J until it fetched them from its peers, so it must know J. Status-only response.
+    swap_point = 25,
+    swap_point_rsp = 26,
+    k_max_op = 26, // highest allocated opcode
 };
 
 // Response `status` byte; 1-6 mirror craft_error (craft_types.hpp).
@@ -214,6 +218,14 @@ struct keepalive_rsp {
 struct logout_req {
     req_hdr hdr;
 };
+
+// SWAP_POINT: J, the highest dLSN the client reserved before it published this member in place of another
+// (replace_member). Every dLSN above J was sent here; some at or below may have been too, so no write tells J.
+struct swap_point_req {
+    req_hdr hdr;
+    int64_t swap_point;
+};
+// swap_point_rsp: status only.
 // logout_rsp: status only.
 
 // Client-requested resolution round: resolve every unresolved slot <= `upto` (leader-only; the design's
@@ -346,6 +358,7 @@ static_assert(sizeof(req_hdr) == 16);
 static_assert(sizeof(login_req) == 24);
 static_assert(sizeof(login_rsp) == 56);
 static_assert(sizeof(helo_req) == 32);
+static_assert(sizeof(swap_point_req) == 24);
 static_assert(sizeof(write_req) == 40);
 static_assert(sizeof(write_rsp) == 16);
 static_assert(sizeof(read_req) == 40);

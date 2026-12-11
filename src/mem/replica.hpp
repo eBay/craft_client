@@ -173,6 +173,9 @@ public:
     async_result< read_result > read(::io_uring* q, client_hdr hdr, int64_t read_lsn, uint64_t addr, uint64_t len,
                                      sisl::sg_list dest) override;
     async_result< lsn_pair > keep_alive(::io_uring* q, client_hdr hdr) override;
+    // The model never joins empty: it records J (swap_point_received(), for tests) and answers OK in session.
+    async_status swap_point(::io_uring* q, client_hdr hdr, int64_t j) override;
+    int64_t swap_point_received() const { return swap_point_.load(std::memory_order_acquire); }
     // The client-requested resolution round: term-fenced, then delegated to the transport's cold path
     // (leader-only; the model's stand-in for the leader's SyncRSCommitLSN pre-resolution).
     async_result< resolution_result > request_resolution(::io_uring* q, client_hdr hdr, int64_t upto) override;
@@ -206,6 +209,7 @@ public:
         return do_read(hdr, read_lsn, addr, len, std::move(dest));
     }
     result< lsn_pair > srv_keep_alive(client_hdr hdr) { return do_keep_alive(hdr); }
+    status srv_swap_point(client_hdr hdr, int64_t j) { return do_swap_point(hdr, j); }
     // The standalone (one-process = one-replica) resolution round: itself lacking a slot IS the quorum-lacks
     // evidence at N=1, so every hole <= upto is verdicted Empty and the frontier advances through it.
     result< resolution_result > srv_resolve(client_hdr hdr, int64_t upto) { return do_resolve_local(hdr, upto); }
@@ -251,6 +255,8 @@ private:
                                 std::shared_ptr< std::vector< uint8_t > > bytes);
     result< read_result > do_read(client_hdr hdr, int64_t read_lsn, uint64_t addr, uint64_t len, sisl::sg_list dest);
     result< lsn_pair > do_keep_alive(client_hdr hdr);
+    status do_swap_point(client_hdr hdr, int64_t j);
+    std::atomic< int64_t > swap_point_{-2}; // the last swap point a client sent (-2: none)
     result< lsn_pair > do_lsns();
     status do_truncate(int64_t lsn);
     result< resolution_result > do_resolve_local(client_hdr hdr, int64_t upto); // N=1 resolution (srv seam)

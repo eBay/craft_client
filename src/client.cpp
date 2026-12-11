@@ -70,6 +70,10 @@ std::optional< std::error_condition > craft_client::precheck(uint64_t addr, uint
     return std::nullopt;
 }
 
+static async_result< lsn_pair > keep_alive_with_swap_point(::io_uring* q, std::shared_ptr< craft_replica > h,
+                                                           client_hdr hdr, std::shared_ptr< read_route_map > route,
+                                                           std::size_t idx, uint64_t gen);
+
 async_status craft_client::login(uint64_t client_token) {
     auto const ms = members(); // replace_member must not run concurrently with login (see client.hpp)
     auto const& replicas = ms->backends;
@@ -111,6 +115,10 @@ async_status craft_client::login(uint64_t client_token) {
         route_->reset(n, lr->dLSN);
         for (std::size_t i = 0; i < n; ++i)
             route_->set_generation(i, ms->gens[i]); // generations survive re-login
+        // Every member is told L as its swap point: one swapped in, by this client or while it was down, holds no slot
+        // up to L until it fetched them from its peers. Each admission probe carries it; a member that doesn't take it
+        // there (down, or not yet at the login's term) gets it on a later keep_alive.
+        route_->swap_points_due_at(lr->dLSN);
         // Establish + probe every member and admit for I/O only once the cluster can actually serve it. There is
         // NO data-path leader: login may have been brokered by any member (a follower forwards to the RAFT leader
         // and answers), and the RAFT leader may be a skinny consensus node holding no data -- so no member is
@@ -125,8 +133,8 @@ async_status craft_client::login(uint64_t client_token) {
             client_hdr const probe_hdr = make_hdr();
             std::vector< async_result< lsn_pair > > probes;
             probes.reserve(n);
-            for (auto& h : replicas)
-                probes.push_back(h->keep_alive(nullptr, probe_hdr));
+            for (std::size_t i = 0; i < n; ++i)
+                probes.push_back(keep_alive_with_swap_point(nullptr, replicas[i], probe_hdr, route_, i, ms->gens[i]));
             auto const acks = co_await sisl::async::when_all(std::move(probes));
             std::size_t acked = 0;
             std::size_t refused = 0; // sticky: these members can never ack with this credential
@@ -188,6 +196,10 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
     // then reads the highest reserved dLSN J, so every dLSN above J is sent to the new backend.
     auto const ms = members_.load(std::memory_order_seq_cst); // seq_cst: see dlsn_tracker::reserve()
     auto const& replicas = ms->backends;
+    // A write-only stream drives no keep_alive of its own: while a member waits for its swap point (swapped in, or
+    // missed it at login), each write tops up that member's keep_alive (one outstanding per leg), which carries it.
+    // Only those legs: a member down for the session would otherwise keep the others' keep_alives back to back.
+    if (route_->any_swap_point_due()) drive_keepalives(q, replicas.size(), /*only_swap_due=*/true);
 
     // Ack at quorum, not at the slowest replica: a straggler must not cost every write the transport's timeout.
     // Stragglers keep running detached, so each replica op must have consumed `data` by its first suspension
@@ -411,22 +423,35 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
 // A detached keep_alive to one leg: fetch its commit/append and reset its session watchdog, feed the reply to
 // the router (advances synced_ -> the reclaim floor + recovery), then release the leg's one-outstanding flag.
 // Fire-and-forget, so it captures the map by shared_ptr (it may outlive the client) and the backend by value.
+// A member swapped in still waiting for its swap point gets it before a keep_alive, on every one until it lands: it
+// may be installing a snapshot (OFFLINE) for a while.
+static async_result< lsn_pair > keep_alive_with_swap_point(::io_uring* q, std::shared_ptr< craft_replica > h,
+                                                           client_hdr hdr, std::shared_ptr< read_route_map > route,
+                                                           std::size_t idx, uint64_t gen) {
+    if (auto const j = route->swap_point_due(idx, gen)) {
+        if (auto const s = co_await h->swap_point(q, hdr, *j); s) route->swap_point_delivered(idx, gen, *j);
+    }
+    co_return co_await h->keep_alive(q, hdr);
+}
+
 static async_status fire_keepalive(::io_uring* q, std::shared_ptr< craft_replica > h, client_hdr hdr,
                                    std::shared_ptr< read_route_map > route, std::size_t idx, uint64_t gen,
                                    leg_count leg) {
-    auto r = co_await h->keep_alive(q, hdr);
+    auto r = co_await keep_alive_with_swap_point(q, h, hdr, route, idx, gen);
     if (r.has_value()) route->advance_synced(idx, gen, r->commit_lsn);
     route->end_keepalive(idx, gen);
     leg.done();
     co_return ok();
 }
 
-void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx) {
+void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx, bool only_swap_due) {
     if (term_ == 0) return; // no session yet: nothing to keep alive
     client_hdr const hdr = make_hdr();
     auto const ms = members();
     for (std::size_t m = 0; m < ms->backends.size(); ++m) {
-        if (m == exclude_idx) continue;
+        if (only_swap_due && !route_->swap_point_due(m, ms->gens[m])) continue;
+        // The leg a read was served by is fresh, unless its swap point is still due: only a keep_alive carries that.
+        if (m == exclude_idx && !route_->swap_point_due(m, ms->gens[m])) continue;
         // One outstanding keep_alive per leg is the whole collapse: a busy read stream tops a leg up again only
         // once its previous keep_alive has completed, never one-per-read. The per-leg flag is process-wide, not
         // per queue -- liveness needs ONE keep_alive per member -- so under blk-mq whichever queue thread wins
@@ -447,8 +472,8 @@ async_status craft_client::flush(::io_uring* q) {
     client_hdr const hdr = make_hdr();
     std::vector< async_result< lsn_pair > > futs;
     futs.reserve(n);
-    for (auto& h : ms->backends)
-        futs.push_back(h->keep_alive(q, hdr));
+    for (std::size_t i = 0; i < n; ++i)
+        futs.push_back(keep_alive_with_swap_point(q, ms->backends[i], hdr, route_, i, ms->gens[i]));
 
     auto const results = co_await sisl::async::when_all(std::move(futs));
     bool any = false;

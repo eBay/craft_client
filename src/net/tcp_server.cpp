@@ -104,6 +104,9 @@ void craft_tcp_server::serve(craft_conn conn) {
         case wire::op::keepalive:
             on_keep_alive(conn, *parsed);
             break;
+        case wire::op::swap_point:
+            on_swap_point(conn, *parsed);
+            break;
         case wire::op::resolve:
             on_resolve(conn, *parsed);
             break;
@@ -326,6 +329,21 @@ void craft_tcp_server::on_resolve(craft_conn& conn, wire::message const& req) {
     std::vector< uint8_t > out;
     wire::frame_message(out, wire::op::resolve_rsp, static_cast< uint8_t >(code), req.hdr.request_id, as_bytes(rsp),
                         body);
+    conn.send_all(out);
+}
+
+void craft_tcp_server::on_swap_point(craft_conn& conn, wire::message const& req) {
+    auto const sp = wire::decode< wire::swap_point_req >(req.op_header);
+    wire::status code = wire::status::ok;
+    if (!session_active_) {
+        code = wire::status::stale_term;
+    } else if (auto const r = replica_->srv_swap_point(
+                   client_hdr{session_term_, sp.hdr.commit_lsn, sp.hdr.all_committed_lsn}, sp.swap_point);
+               !r) {
+        code = to_wire_status(r.error());
+    }
+    std::vector< uint8_t > out;
+    wire::frame_message(out, wire::op::swap_point_rsp, static_cast< uint8_t >(code), req.hdr.request_id, {}, {});
     conn.send_all(out);
 }
 

@@ -190,6 +190,9 @@ struct craft_cluster_server::impl {
             case wire::op::keepalive:
                 on_keep_alive(*parsed, replica, rid, conn_term, bound, out);
                 break;
+            case wire::op::swap_point:
+                on_swap_point(*parsed, replica, rid, conn_term, bound, out);
+                break;
             case wire::op::resolve:
                 on_resolve(*parsed, replica, rid, conn_term, bound, out);
                 break;
@@ -339,6 +342,22 @@ struct craft_cluster_server::impl {
             }
         }
         wire::frame_message(out, wire::op::read_rsp, static_cast< uint8_t >(code), rid, as_bytes(rsp), body);
+    }
+
+    void on_swap_point(wire::message const& req, MemCraftReplica* replica, uint16_t rid, uint64_t conn_term, bool bound,
+                       std::vector< uint8_t >& out) {
+        auto const sp = wire::decode< wire::swap_point_req >(req.op_header);
+        wire::status code = wire::status::ok;
+        if (!bound) {
+            code = wire::status::stale_term;
+        } else if (!group.net->is_up(replica->id())) {
+            code = wire::status::replica_down;
+        } else if (auto const r = replica->srv_swap_point(
+                       client_hdr{conn_term, sp.hdr.commit_lsn, sp.hdr.all_committed_lsn}, sp.swap_point);
+                   !r) {
+            code = to_wire_status(r.error());
+        }
+        wire::frame_message(out, wire::op::swap_point_rsp, static_cast< uint8_t >(code), rid, {}, {});
     }
 
     void on_keep_alive(wire::message const& req, MemCraftReplica* replica, uint16_t rid, uint64_t conn_term, bool bound,

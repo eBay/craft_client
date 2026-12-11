@@ -84,6 +84,9 @@ public:
                                                                            int64_t all_committed_lsn);
     sisl::async::light_task< std::expected< lsn_reply, net_error > > keep_alive(int64_t commit_lsn,
                                                                                 int64_t all_committed_lsn);
+    // The client's swap point J for this member (replace_member); status only.
+    sisl::async::light_task< std::expected< wire::status, net_error > > swap_point(int64_t j, int64_t commit_lsn,
+                                                                                   int64_t all_committed_lsn);
     // The client-requested resolution round, on the data connection like every mid-session verb. The round is
     // slow leader work (fetch-from-holder), but replies demux by request_id, so the parked leg costs the data
     // ops in flight nothing.

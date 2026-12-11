@@ -289,6 +289,18 @@ result< lsn_pair > MemCraftReplica::do_keep_alive(client_hdr hdr) {
     return lsn_pair{state_.commit_lsn, state_.last_append_lsn};
 }
 
+status MemCraftReplica::do_swap_point(client_hdr hdr, int64_t j) {
+    std::lock_guard< std::mutex > g{mu_};
+    if (!session_current_locked(hdr.term)) return fail(craft_error::STALE_TERM);
+    swap_point_.store(j, std::memory_order_release);
+    return sisl::ok();
+}
+
+async_status MemCraftReplica::swap_point(::io_uring*, client_hdr hdr, int64_t j) {
+    if (net_ && !fault_snapshot()->up) co_return fail(craft_error::REPLICA_DOWN);
+    co_return do_swap_point(hdr, j);
+}
+
 result< lsn_pair > MemCraftReplica::do_lsns() {
     if (net_ && !net_->is_up(ep_.id)) return fail(craft_error::REPLICA_DOWN);
     std::lock_guard< std::mutex > g{mu_};

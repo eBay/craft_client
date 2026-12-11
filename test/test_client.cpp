@@ -1229,6 +1229,52 @@ TEST(ReadRouteMap, ReplaceMemberGatesReadsOnTheReplacePoint) {
     EXPECT_EQ(m.generation(2), 1u);
 }
 
+// finish_replace leaves J to deliver to the new member, for its generation only, until delivered.
+TEST(ReadRouteMap, ASwapPointIsDueUntilDelivered) {
+    craft::read_route_map m;
+    m.reset(3, /*L=*/-1);
+    EXPECT_FALSE(m.swap_point_due(2, 0)) << "no swap yet";
+    m.begin_replace(2, /*gen=*/1);
+    m.finish_replace(2, /*J=*/-1);
+    EXPECT_FALSE(m.swap_point_due(2, 0)) << "not for the replaced backend's generation";
+    ASSERT_TRUE(m.swap_point_due(2, 1));
+    EXPECT_EQ(*m.swap_point_due(2, 1), -1) << "J = -1 is a swap point too";
+    m.swap_point_delivered(2, 1, 5);
+    EXPECT_TRUE(m.swap_point_due(2, 1)) << "a delivery of another J clears nothing";
+    m.swap_point_delivered(2, 1, -1);
+    EXPECT_FALSE(m.swap_point_due(2, 1));
+
+    m.begin_replace(2, /*gen=*/2);
+    m.finish_replace(2, /*J=*/20);
+    ASSERT_TRUE(m.swap_point_due(2, 2));
+    EXPECT_EQ(*m.swap_point_due(2, 2), 20);
+    EXPECT_TRUE(m.any_swap_point_due());
+
+    // A login's map owes every member the login's L, for the generation it holds.
+    craft::read_route_map login;
+    login.reset(3, /*L=*/30);
+    login.set_generation(2, 2);
+    login.swap_points_due_at(30);
+    for (std::size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(login.swap_point_due(i, 0));
+        EXPECT_EQ(*login.swap_point_due(i, 0), 30);
+    }
+    ASSERT_TRUE(login.swap_point_due(2, 2));
+    EXPECT_EQ(*login.swap_point_due(2, 2), 30) << "L, not the J an earlier session owed";
+    EXPECT_FALSE(login.swap_point_due(2, 1)) << "not for another backend's generation";
+    login.swap_point_delivered(0, 0, 30);
+    EXPECT_FALSE(login.swap_point_due(0, 0));
+    EXPECT_TRUE(login.swap_point_due(1, 0)) << "each member is cleared on its own delivery";
+
+    // A second replacement while J = 20 is still due: the new backend gets none until its own finish_replace.
+    m.begin_replace(2, /*gen=*/3);
+    EXPECT_FALSE(m.swap_point_due(2, 3)) << "J = 20 was the replaced backend's";
+    EXPECT_FALSE(m.any_swap_point_due());
+    m.finish_replace(2, /*J=*/40);
+    ASSERT_TRUE(m.swap_point_due(2, 3));
+    EXPECT_EQ(*m.swap_point_due(2, 3), 40);
+}
+
 // A member that proved commit_lsn >= J is not stranded by an old member's missed write that folds afterwards: the
 // fold records no miss at or below a member's own commit_lsn, and eligibility (c) treats an overlay slot at or
 // below it as held.
@@ -1344,6 +1390,15 @@ public:
         return inner_->read(q, hdr, read_lsn, addr, len, std::move(dest));
     }
     async_result< lsn_pair > keep_alive(::io_uring* q, client_hdr hdr) override { return inner_->keep_alive(q, hdr); }
+    std::atomic< int > swap_points{0};
+    std::atomic< int64_t > swap_point_j{-2};
+    std::atomic< bool > refuse_swap_point{false}; // answers REPLICA_DOWN, as a member still installing would refuse
+    async_status swap_point(::io_uring* q, client_hdr hdr, int64_t j) override {
+        ++swap_points;
+        if (refuse_swap_point) co_return std::unexpected(craft::make_error_condition(craft::craft_error::REPLICA_DOWN));
+        swap_point_j = j;
+        co_return co_await inner_->swap_point(q, hdr, j);
+    }
     async_result< resolution_result > request_resolution(::io_uring* q, client_hdr hdr, int64_t upto) override {
         ++resolutions;
         resolution_token = hdr.client_token;
@@ -1395,6 +1450,101 @@ TEST(CraftClient, ReplaceMemberRoutesAroundTheNewMemberUntilItCatchesUp) {
     for (int i = 0; i < 6; ++i)
         EXPECT_EQ(rd(*client, 4), b);
     EXPECT_GT(fresh->reads.load(), 0) << "once caught up it serves reads again (rotating start)";
+}
+
+// The swapped-in member is told J, the swap point, on the keep_alive drive, until it takes it: it may refuse a while
+// (a member installing a snapshot answers OFFLINE). Once it took J, no keep_alive sends it again.
+TEST(CraftClient, ASwappedInMemberIsToldTheSwapPointUntilItTakesIt) {
+    auto set = craft::make_mem_replica_group(boost::uuids::random_generator()(), 3, PAGE);
+    std::vector< std::shared_ptr< craft::craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = std::make_shared< craft::craft_client >(std::move(backends), 0);
+    ASSERT_TRUE(rg(client->login(TOKEN)).has_value());
+    auto a = page_of(0xA1);
+    auto b = page_of(0xA2);
+    ASSERT_TRUE(wr(*client, 3, a));
+    ASSERT_TRUE(wr(*client, 4, b));
+
+    auto fresh = std::make_shared< counting_replica >(set.replicas[2]);
+    fresh->refuse_swap_point = true;
+    ASSERT_FALSE(client->replace_member(set.replicas[2]->id(), fresh));
+    int64_t const j = 1; // two writes reserved dLSNs 0 and 1 before the swap
+
+    auto const drive = [&client](std::size_t exclude = craft::k_no_leg) {
+        craft::drive_keepalives(client, exclude);
+        // The drive is detached: wait for the leg to finish (one outstanding per member).
+        for (int i = 0; i < 200 && client->detached_legs() > 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+    drive(/*exclude=*/2); // as a read served by the new member drives the others
+    EXPECT_EQ(fresh->swap_points.load(), 1) << "sent on the next keep_alive, even to the leg a read was served by";
+    EXPECT_EQ(fresh->swap_point_j.load(), -2) << "refused";
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 2) << "sent again, as it wasn't taken";
+
+    fresh->refuse_swap_point = false;
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 3);
+    EXPECT_EQ(fresh->swap_point_j.load(), j) << "J, not the dLSN of any write it got";
+    EXPECT_EQ(set.replicas[2]->swap_point_received(), j);
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 3) << "taken: not sent again";
+}
+
+namespace {
+// The keep_alive legs a client drove are detached: wait for every one to finish.
+void settle_legs(std::shared_ptr< craft::craft_client > const& c) {
+    for (int i = 0; i < 200 && craft::detached_legs(c) > 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+} // namespace
+
+// A client that logs in with a member swapped in that it never told (a new process, or a swap made while it was down)
+// tells every member the login's L as its swap point: a member that joined empty stays pending until it learns one.
+TEST(CraftClient, ALoginTellsEveryMemberItsDLSNAsTheSwapPoint) {
+    auto set = craft::make_mem_replica_group(boost::uuids::random_generator()(), 3, PAGE);
+    std::vector< std::shared_ptr< craft::craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto first = std::make_shared< craft::craft_client >(backends, 0);
+    ASSERT_TRUE(rg(first->login(TOKEN)).has_value());
+    auto a = page_of(0xB1);
+    ASSERT_TRUE(wr(*first, 3, a)); // dLSN 0, everywhere
+    ASSERT_TRUE(wr(*first, 4, a)); // dLSN 1, everywhere
+    settle_legs(first);
+
+    auto second = std::make_shared< craft::craft_client >(backends, 0);
+    ASSERT_TRUE(rg(second->login(TOKEN + 1)).has_value());
+    int64_t const L = 1;                                 // both writes were acked by every member
+    ASSERT_TRUE(rg(second->flush(nullptr)).has_value()); // its keep_alives carry the swap points
+    for (auto const& r : set.replicas)
+        EXPECT_EQ(r->swap_point_received(), L);
+}
+
+// A swap point a session never delivered is replaced by the next login's L: the member has to hold everything up to L
+// anyway, and every dLSN above it reaches the member.
+TEST(CraftClient, AReloginTellsAMemberItsDLSNInPlaceOfAnUndeliveredSwapPoint) {
+    auto set = craft::make_mem_replica_group(boost::uuids::random_generator()(), 3, PAGE);
+    std::vector< std::shared_ptr< craft::craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto first = std::make_shared< craft::craft_client >(backends, 0);
+    ASSERT_TRUE(rg(first->login(TOKEN)).has_value());
+    auto a = page_of(0xC1);
+    ASSERT_TRUE(wr(*first, 3, a)); // dLSN 0, everywhere
+
+    auto fresh = std::make_shared< counting_replica >(set.replicas[2]);
+    fresh->refuse_swap_point = true;
+    ASSERT_FALSE(first->replace_member(set.replicas[2]->id(), fresh)); // J = 0
+    ASSERT_TRUE(wr(*first, 4, a));                                     // dLSN 1, to the new member too
+    ASSERT_TRUE(wr(*first, 5, a));                                     // dLSN 2
+    settle_legs(first);
+    EXPECT_GT(fresh->swap_points.load(), 0) << "the writes drove its swap point";
+    EXPECT_EQ(fresh->swap_point_j.load(), -2) << "never taken";
+
+    fresh->refuse_swap_point = false;
+    std::vector< std::shared_ptr< craft::craft_replica > > now{set.replicas[0], set.replicas[1], fresh};
+    auto second = std::make_shared< craft::craft_client >(std::move(now), 0);
+    ASSERT_TRUE(rg(second->login(TOKEN + 1)).has_value());
+    int64_t const L = 2;
+    ASSERT_TRUE(rg(second->flush(nullptr)).has_value());
+    EXPECT_EQ(fresh->swap_point_j.load(), L) << "the new login's L, not the J it never took";
+    EXPECT_EQ(set.replicas[2]->swap_point_received(), L);
 }
 
 // Every write lands on the old backend or the new one, and every dLSN above the old backend's last one reaches the

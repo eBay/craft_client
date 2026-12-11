@@ -82,6 +82,7 @@ private:
     void on_write(craft_conn&, wire::message const&);
     void on_read(craft_conn&, wire::message const&);
     void on_keep_alive(craft_conn&, wire::message const&);
+    void on_swap_point(craft_conn&, wire::message const&);
     void on_resolve(craft_conn&, wire::message const&);
     void on_create_volume(craft_conn&, wire::message const&);
     void on_get_rs_commit_lsn(craft_conn& conn, wire::message const& req);
