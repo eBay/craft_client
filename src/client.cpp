@@ -70,6 +70,10 @@ std::optional< std::error_condition > craft_client::precheck(uint64_t addr, uint
     return std::nullopt;
 }
 
+static async_result< lsn_pair > keep_alive_with_swap_point(::io_uring* q, std::shared_ptr< craft_replica > h,
+                                                           client_hdr hdr, std::shared_ptr< read_route_map > route,
+                                                           std::size_t idx, uint64_t gen);
+
 async_status craft_client::login(uint64_t client_token) {
     auto const ms = members(); // replace_member must not run concurrently with login (see client.hpp)
     auto const& replicas = ms->backends;
@@ -112,7 +116,8 @@ async_status craft_client::login(uint64_t client_token) {
         for (std::size_t i = 0; i < n; ++i)
             route_->set_generation(i, ms->gens[i]); // generations survive re-login
         // Every member is told L as its swap point: one swapped in, by this client or while it was down, holds no slot
-        // up to L until it fetched them from its peers.
+        // up to L until it fetched them from its peers. Each admission probe carries it; a member that doesn't take it
+        // there (down, or not yet at the login's term) gets it on a later keep_alive.
         route_->swap_points_due_at(lr->dLSN);
         // Establish + probe every member and admit for I/O only once the cluster can actually serve it. There is
         // NO data-path leader: login may have been brokered by any member (a follower forwards to the RAFT leader
@@ -128,8 +133,8 @@ async_status craft_client::login(uint64_t client_token) {
             client_hdr const probe_hdr = make_hdr();
             std::vector< async_result< lsn_pair > > probes;
             probes.reserve(n);
-            for (auto& h : replicas)
-                probes.push_back(h->keep_alive(nullptr, probe_hdr));
+            for (std::size_t i = 0; i < n; ++i)
+                probes.push_back(keep_alive_with_swap_point(nullptr, replicas[i], probe_hdr, route_, i, ms->gens[i]));
             auto const acks = co_await sisl::async::when_all(std::move(probes));
             std::size_t acked = 0;
             std::size_t refused = 0; // sticky: these members can never ack with this credential
@@ -191,9 +196,9 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
     // then reads the highest reserved dLSN J, so every dLSN above J is sent to the new backend.
     auto const ms = members_.load(std::memory_order_seq_cst); // seq_cst: see dlsn_tracker::reserve()
     auto const& replicas = ms->backends;
-    // A write-only stream drives no keep_alive of its own: while a member waits for its swap point, each write tops
-    // up that member's keep_alive (one outstanding per leg), which carries it. Only those legs: a member down for the
-    // session would otherwise keep the others' keep_alives back to back.
+    // A write-only stream drives no keep_alive of its own: while a member waits for its swap point (swapped in, or
+    // missed it at login), each write tops up that member's keep_alive (one outstanding per leg), which carries it.
+    // Only those legs: a member down for the session would otherwise keep the others' keep_alives back to back.
     if (route_->any_swap_point_due()) drive_keepalives(q, replicas.size(), /*only_swap_due=*/true);
 
     // Ack at quorum, not at the slowest replica: a straggler must not cost every write the transport's timeout.
