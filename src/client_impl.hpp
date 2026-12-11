@@ -59,7 +59,8 @@ public:
     async_result< size_t > read(::io_uring* q, uint64_t addr, uint64_t len, sisl::sg_list dest);
     async_status flush(::io_uring* q);
     async_status logout();
-    void drive_keepalives(::io_uring* q, std::size_t exclude_idx);
+    // only_swap_due: just the legs whose member still waits for its swap point (a write's top-up).
+    void drive_keepalives(::io_uring* q, std::size_t exclude_idx, bool only_swap_due = false);
     // Swap the backend of member `old_id` for `backend` while IO runs (a replica move). See client.hpp.
     std::error_condition replace_member(peer_id_t const& old_id, std::shared_ptr< craft_replica > backend);
 

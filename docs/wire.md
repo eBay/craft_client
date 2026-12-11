@@ -282,9 +282,21 @@ The client swapped this member in for another (`replace_member`) at dLSN J: J is
 when it published the new member set. Every dLSN above J is sent to this member; some at or below J may have been
 too (a write that reserved its dLSN before J was read but loaded the member set after), so the member can't tell J
 from the writes it gets. A member that joined its group empty holds no slot at or below J until it fetched them from
-its peers, and is no evidence of any until then. The client sends it on its keep_alive drive to that member, before
-the keep_alive, until a reply says `ok`: the member may be installing a snapshot meanwhile. Term-fenced. A server
-whose replicas never join empty answers `ok` and ignores it.
+its peers, and is no evidence of any until then.
+
+A login is the other source of J: after every login the client sends each member J = L, the login's dLSN. The
+session's first dLSN is L + 1 and every write goes to the whole member set, so this covers a member the client never
+swapped in itself (a new client process, or a swap recorded while the client was down) and a swap point an earlier
+session never delivered. A member that didn't join empty just acknowledges.
+
+The client sends it on its keep_alive drive to that member, before the keep_alive, until a reply says `ok`: the
+member may be installing a snapshot meanwhile. Term-fenced. A server whose replicas never join empty answers `ok`
+and ignores it.
+
+**Compatibility floor.** Every member is sent this op after every login, and no capability is negotiated, so every
+member of a volume must answer it before a client that sends it (craft_client >= 0.9.1) attaches: HomeBlocks
+>= 6.0.59 with block_mgr2 carrying SDS/block_mgr2#16. An older server closes the connection on an unknown op, which
+fails the I/O in flight on it, and the client sends the op again on the next keep_alive.
 
 Request operation header (24 bytes):
 

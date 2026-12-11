@@ -107,12 +107,13 @@ async_status craft_client::login(uint64_t client_token) {
         // session still holds a shared_ptr to the old map (the when_quorum hook captured a copy) and may run
         // record_completion after we return -- reconstructing the live map under it would race. The old map is
         // orphaned and freed once its last straggler finishes.
-        auto const prev_route = std::exchange(route_, std::make_shared< read_route_map >());
+        route_ = std::make_shared< read_route_map >();
         route_->reset(n, lr->dLSN);
-        for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t i = 0; i < n; ++i)
             route_->set_generation(i, ms->gens[i]); // generations survive re-login
-            if (prev_route) route_->carry_swap_point(i, *prev_route); // so does a swap point not delivered yet
-        }
+        // Every member is told L as its swap point: one swapped in, by this client or while it was down, holds no slot
+        // up to L until it fetched them from its peers.
+        route_->swap_points_due_at(lr->dLSN);
         // Establish + probe every member and admit for I/O only once the cluster can actually serve it. There is
         // NO data-path leader: login may have been brokered by any member (a follower forwards to the RAFT leader
         // and answers), and the RAFT leader may be a skinny consensus node holding no data -- so no member is
@@ -190,9 +191,10 @@ async_result< size_t > craft_client::write(::io_uring* q, uint64_t addr, uint64_
     // then reads the highest reserved dLSN J, so every dLSN above J is sent to the new backend.
     auto const ms = members_.load(std::memory_order_seq_cst); // seq_cst: see dlsn_tracker::reserve()
     auto const& replicas = ms->backends;
-    // A write-only stream drives no keep_alive of its own: while a swapped-in member waits for its swap point, each
-    // write tops up the legs' keep_alives (one outstanding per leg), which carry it.
-    if (route_->any_swap_point_due()) drive_keepalives(q, replicas.size());
+    // A write-only stream drives no keep_alive of its own: while a member waits for its swap point, each write tops
+    // up that member's keep_alive (one outstanding per leg), which carries it. Only those legs: a member down for the
+    // session would otherwise keep the others' keep_alives back to back.
+    if (route_->any_swap_point_due()) drive_keepalives(q, replicas.size(), /*only_swap_due=*/true);
 
     // Ack at quorum, not at the slowest replica: a straggler must not cost every write the transport's timeout.
     // Stragglers keep running detached, so each replica op must have consumed `data` by its first suspension
@@ -437,11 +439,12 @@ static async_status fire_keepalive(::io_uring* q, std::shared_ptr< craft_replica
     co_return ok();
 }
 
-void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx) {
+void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx, bool only_swap_due) {
     if (term_ == 0) return; // no session yet: nothing to keep alive
     client_hdr const hdr = make_hdr();
     auto const ms = members();
     for (std::size_t m = 0; m < ms->backends.size(); ++m) {
+        if (only_swap_due && !route_->swap_point_due(m, ms->gens[m])) continue;
         // The leg a read was served by is fresh, unless its swap point is still due: only a keep_alive carries that.
         if (m == exclude_idx && !route_->swap_point_due(m, ms->gens[m])) continue;
         // One outstanding keep_alive per leg is the whole collapse: a busy read stream tops a leg up again only

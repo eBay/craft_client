@@ -374,8 +374,7 @@ public:
         swap_due_[idx].store(J + 2, std::memory_order_release); // delivered to the new member next (swap_point_due)
     }
     // The swap point J still to deliver to the member in slot `idx` (craft_replica::swap_point), if any: set by
-    // finish_replace, cleared once the member took it. Kept across a re-login (reset), as the generation is: the
-    // member needs J whichever session tells it.
+    // finish_replace or by a login (swap_points_due_at), cleared once the member took it.
     std::optional< int64_t > swap_point_due(std::size_t idx, uint64_t gen) const {
         if (gen != gen_[idx].load(std::memory_order_acquire)) return std::nullopt;
         auto const v = swap_due_[idx].load(std::memory_order_acquire);
@@ -395,11 +394,15 @@ public:
             if (swap_due_[i].load(std::memory_order_acquire) != 0) return true;
         return false;
     }
-    // After reset() and set_generation(): a swap point the previous session's map still owed slot `idx` is owed by
-    // this one, for the same backend generation. The member needs J whichever session tells it.
-    void carry_swap_point(std::size_t idx, read_route_map const& prev) {
-        if (prev.gen_[idx].load(std::memory_order_acquire) != gen_[idx].load(std::memory_order_acquire)) return;
-        swap_due_[idx].store(prev.swap_due_[idx].load(std::memory_order_acquire), std::memory_order_release);
+    // At login, after reset(): every member's swap point is the login's L. The session's first dLSN is L + 1, and a
+    // write loads the member set after it reserves, so every dLSN above L reaches every member of the set. That
+    // covers a member the client never told (a new process, or a swap OM recorded while the client was down) and
+    // one a previous session's swap point never reached: a member that joined empty must hold everything up to L
+    // anyway, and if L is below an older J the login dropped everything above L. A member that didn't join empty
+    // just acknowledges.
+    void swap_points_due_at(int64_t L) {
+        for (std::size_t i = 0; i < n_; ++i)
+            swap_due_[i].store(L + 2, std::memory_order_release);
     }
     uint64_t generation(std::size_t idx) const { return gen_[idx].load(std::memory_order_acquire); }
     // After reset(): adopt the generation the client's member set holds for slot `idx` (it survives re-login).
