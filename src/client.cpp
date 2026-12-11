@@ -442,7 +442,8 @@ void craft_client::drive_keepalives(::io_uring* q, std::size_t exclude_idx) {
     client_hdr const hdr = make_hdr();
     auto const ms = members();
     for (std::size_t m = 0; m < ms->backends.size(); ++m) {
-        if (m == exclude_idx) continue;
+        // The leg a read was served by is fresh, unless its swap point is still due: only a keep_alive carries that.
+        if (m == exclude_idx && !route_->swap_point_due(m, ms->gens[m])) continue;
         // One outstanding keep_alive per leg is the whole collapse: a busy read stream tops a leg up again only
         // once its previous keep_alive has completed, never one-per-read. The per-leg flag is process-wide, not
         // per queue -- liveness needs ONE keep_alive per member -- so under blk-mq whichever queue thread wins

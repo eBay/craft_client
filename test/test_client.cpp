@@ -1468,14 +1468,14 @@ TEST(CraftClient, ASwappedInMemberIsToldTheSwapPointUntilItTakesIt) {
     ASSERT_FALSE(client->replace_member(set.replicas[2]->id(), fresh));
     int64_t const j = 1; // two writes reserved dLSNs 0 and 1 before the swap
 
-    auto const drive = [&client] {
-        craft::drive_keepalives(client);
+    auto const drive = [&client](std::size_t exclude = craft::k_no_leg) {
+        craft::drive_keepalives(client, exclude);
         // The drive is detached: wait for the leg to finish (one outstanding per member).
         for (int i = 0; i < 200 && client->detached_legs() > 0; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
     };
-    drive();
-    EXPECT_EQ(fresh->swap_points.load(), 1) << "sent on the next keep_alive";
+    drive(/*exclude=*/2); // as a read served by the new member drives the others
+    EXPECT_EQ(fresh->swap_points.load(), 1) << "sent on the next keep_alive, even to the leg a read was served by";
     EXPECT_EQ(fresh->swap_point_j.load(), -2) << "refused";
     drive();
     EXPECT_EQ(fresh->swap_points.load(), 2) << "sent again, as it wasn't taken";
