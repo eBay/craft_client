@@ -1250,6 +1250,28 @@ TEST(ReadRouteMap, ASwapPointIsDueUntilDelivered) {
     m.set_generation(2, 2);
     ASSERT_TRUE(m.swap_point_due(2, 2));
     EXPECT_EQ(*m.swap_point_due(2, 2), 20);
+    EXPECT_TRUE(m.any_swap_point_due());
+
+    // The client's re-login installs a fresh map: the swap point is carried to it, for the same generation only.
+    craft::read_route_map fresh;
+    fresh.reset(3, /*L=*/30);
+    fresh.set_generation(2, 2);
+    fresh.carry_swap_point(2, m);
+    ASSERT_TRUE(fresh.swap_point_due(2, 2));
+    EXPECT_EQ(*fresh.swap_point_due(2, 2), 20);
+    craft::read_route_map other;
+    other.reset(3, /*L=*/30);
+    other.set_generation(2, 3);
+    other.carry_swap_point(2, m);
+    EXPECT_FALSE(other.any_swap_point_due()) << "another backend's swap point isn't this one's";
+
+    // A second replacement while J = 20 is still due: the new backend gets none until its own finish_replace.
+    m.begin_replace(2, /*gen=*/3);
+    EXPECT_FALSE(m.swap_point_due(2, 3)) << "J = 20 was the replaced backend's";
+    EXPECT_FALSE(m.any_swap_point_due());
+    m.finish_replace(2, /*J=*/40);
+    ASSERT_TRUE(m.swap_point_due(2, 3));
+    EXPECT_EQ(*m.swap_point_due(2, 3), 40);
 }
 
 // A member that proved commit_lsn >= J is not stranded by an old member's missed write that folds afterwards: the

@@ -360,6 +360,8 @@ public:
     // because the floor J already requires the new member to hold everything up to J itself.
     void begin_replace(std::size_t idx, uint64_t gen) {
         std::lock_guard< std::mutex > fg{fold_mu_};
+        // A swap point still due belongs to the backend replaced now: the new one gets its own (finish_replace).
+        swap_due_[idx].store(0, std::memory_order_release);
         gen_[idx].store(gen, std::memory_order_release);
         floor_[idx].store(kNever, std::memory_order_release);
         synced_[idx].store(k_unsynced, std::memory_order_release);
@@ -379,10 +381,25 @@ public:
         auto const v = swap_due_[idx].load(std::memory_order_acquire);
         return v == 0 ? std::nullopt : std::optional< int64_t >{v - 2};
     }
+    // Under fold_mu_, as begin_replace() is: an older backend's acknowledgement can't pass the generation check, then
+    // clear a newer backend's swap point (the same J, with no write between the two replacements).
     void swap_point_delivered(std::size_t idx, uint64_t gen, int64_t J) {
+        std::lock_guard< std::mutex > fg{fold_mu_};
         if (gen != gen_[idx].load(std::memory_order_acquire)) return;
         int64_t due = J + 2;
         swap_due_[idx].compare_exchange_strong(due, 0, std::memory_order_acq_rel);
+    }
+    // Whether any member still waits for its swap point: a write then drives the keep_alives that deliver it.
+    bool any_swap_point_due() const {
+        for (std::size_t i = 0; i < n_; ++i)
+            if (swap_due_[i].load(std::memory_order_acquire) != 0) return true;
+        return false;
+    }
+    // After reset() and set_generation(): a swap point the previous session's map still owed slot `idx` is owed by
+    // this one, for the same backend generation. The member needs J whichever session tells it.
+    void carry_swap_point(std::size_t idx, read_route_map const& prev) {
+        if (prev.gen_[idx].load(std::memory_order_acquire) != gen_[idx].load(std::memory_order_acquire)) return;
+        swap_due_[idx].store(prev.swap_due_[idx].load(std::memory_order_acquire), std::memory_order_release);
     }
     uint64_t generation(std::size_t idx) const { return gen_[idx].load(std::memory_order_acquire); }
     // After reset(): adopt the generation the client's member set holds for slot `idx` (it survives re-login).

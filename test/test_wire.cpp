@@ -82,8 +82,10 @@ TEST(CraftWire, OpHeaderSizes) {
     EXPECT_EQ(op_hdr_size(static_cast< uint8_t >(op::auth_challenge)), 32u);
     EXPECT_EQ(op_hdr_size(static_cast< uint8_t >(op::auth_proof)), 32u);
     EXPECT_EQ(op_hdr_size(static_cast< uint8_t >(op::auth_result)), 32u);
+    EXPECT_EQ(op_hdr_size(static_cast< uint8_t >(op::swap_point)), 24u);
+    EXPECT_EQ(op_hdr_size(static_cast< uint8_t >(op::swap_point_rsp)), 0u);
     EXPECT_FALSE(op_hdr_size(0).has_value());
-    EXPECT_FALSE(op_hdr_size(25).has_value());
+    EXPECT_FALSE(op_hdr_size(static_cast< uint8_t >(op::k_max_op) + 1).has_value());
     EXPECT_FALSE(op_hdr_size(99).has_value());
 
     EXPECT_TRUE(is_response(static_cast< uint8_t >(op::write_rsp)));
