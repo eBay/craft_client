@@ -1229,6 +1229,29 @@ TEST(ReadRouteMap, ReplaceMemberGatesReadsOnTheReplacePoint) {
     EXPECT_EQ(m.generation(2), 1u);
 }
 
+// finish_replace leaves J to deliver to the new member, for its generation only, until delivered.
+TEST(ReadRouteMap, ASwapPointIsDueUntilDelivered) {
+    craft::read_route_map m;
+    m.reset(3, /*L=*/-1);
+    EXPECT_FALSE(m.swap_point_due(2, 0)) << "no swap yet";
+    m.begin_replace(2, /*gen=*/1);
+    m.finish_replace(2, /*J=*/-1);
+    EXPECT_FALSE(m.swap_point_due(2, 0)) << "not for the replaced backend's generation";
+    ASSERT_TRUE(m.swap_point_due(2, 1));
+    EXPECT_EQ(*m.swap_point_due(2, 1), -1) << "J = -1 is a swap point too";
+    m.swap_point_delivered(2, 1, 5);
+    EXPECT_TRUE(m.swap_point_due(2, 1)) << "a delivery of another J clears nothing";
+    m.swap_point_delivered(2, 1, -1);
+    EXPECT_FALSE(m.swap_point_due(2, 1));
+
+    m.begin_replace(2, /*gen=*/2);
+    m.finish_replace(2, /*J=*/20);
+    m.reset(3, /*L=*/30); // a re-login keeps it: the member needs J whichever session tells it
+    m.set_generation(2, 2);
+    ASSERT_TRUE(m.swap_point_due(2, 2));
+    EXPECT_EQ(*m.swap_point_due(2, 2), 20);
+}
+
 // A member that proved commit_lsn >= J is not stranded by an old member's missed write that folds afterwards: the
 // fold records no miss at or below a member's own commit_lsn, and eligibility (c) treats an overlay slot at or
 // below it as held.
@@ -1344,6 +1367,15 @@ public:
         return inner_->read(q, hdr, read_lsn, addr, len, std::move(dest));
     }
     async_result< lsn_pair > keep_alive(::io_uring* q, client_hdr hdr) override { return inner_->keep_alive(q, hdr); }
+    std::atomic< int > swap_points{0};
+    std::atomic< int64_t > swap_point_j{-2};
+    std::atomic< bool > refuse_swap_point{false}; // answers REPLICA_DOWN, as a member still installing would refuse
+    async_status swap_point(::io_uring* q, client_hdr hdr, int64_t j) override {
+        ++swap_points;
+        if (refuse_swap_point) co_return std::unexpected(craft::make_error_condition(craft::craft_error::REPLICA_DOWN));
+        swap_point_j = j;
+        co_return co_await inner_->swap_point(q, hdr, j);
+    }
     async_result< resolution_result > request_resolution(::io_uring* q, client_hdr hdr, int64_t upto) override {
         ++resolutions;
         resolution_token = hdr.client_token;
@@ -1395,6 +1427,44 @@ TEST(CraftClient, ReplaceMemberRoutesAroundTheNewMemberUntilItCatchesUp) {
     for (int i = 0; i < 6; ++i)
         EXPECT_EQ(rd(*client, 4), b);
     EXPECT_GT(fresh->reads.load(), 0) << "once caught up it serves reads again (rotating start)";
+}
+
+// The swapped-in member is told J, the swap point, on the keep_alive drive, until it takes it: it may refuse a while
+// (a member installing a snapshot answers OFFLINE). Once it took J, no keep_alive sends it again.
+TEST(CraftClient, ASwappedInMemberIsToldTheSwapPointUntilItTakesIt) {
+    auto set = craft::make_mem_replica_group(boost::uuids::random_generator()(), 3, PAGE);
+    std::vector< std::shared_ptr< craft::craft_replica > > backends(set.replicas.begin(), set.replicas.end());
+    auto client = std::make_shared< craft::craft_client >(std::move(backends), 0);
+    ASSERT_TRUE(rg(client->login(TOKEN)).has_value());
+    auto a = page_of(0xA1);
+    auto b = page_of(0xA2);
+    ASSERT_TRUE(wr(*client, 3, a));
+    ASSERT_TRUE(wr(*client, 4, b));
+
+    auto fresh = std::make_shared< counting_replica >(set.replicas[2]);
+    fresh->refuse_swap_point = true;
+    ASSERT_FALSE(client->replace_member(set.replicas[2]->id(), fresh));
+    int64_t const j = 1; // two writes reserved dLSNs 0 and 1 before the swap
+
+    auto const drive = [&client] {
+        craft::drive_keepalives(client);
+        // The drive is detached: wait for the leg to finish (one outstanding per member).
+        for (int i = 0; i < 200 && client->detached_legs() > 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    };
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 1) << "sent on the next keep_alive";
+    EXPECT_EQ(fresh->swap_point_j.load(), -2) << "refused";
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 2) << "sent again, as it wasn't taken";
+
+    fresh->refuse_swap_point = false;
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 3);
+    EXPECT_EQ(fresh->swap_point_j.load(), j) << "J, not the dLSN of any write it got";
+    EXPECT_EQ(set.replicas[2]->swap_point_received(), j);
+    drive();
+    EXPECT_EQ(fresh->swap_points.load(), 3) << "taken: not sent again";
 }
 
 // Every write lands on the old backend or the new one, and every dLSN above the old backend's last one reaches the

@@ -369,6 +369,20 @@ public:
     }
     void finish_replace(std::size_t idx, int64_t J) {
         floor_[idx].store(std::max(J, login_dlsn_), std::memory_order_release);
+        swap_due_[idx].store(J + 2, std::memory_order_release); // delivered to the new member next (swap_point_due)
+    }
+    // The swap point J still to deliver to the member in slot `idx` (craft_replica::swap_point), if any: set by
+    // finish_replace, cleared once the member took it. Kept across a re-login (reset), as the generation is: the
+    // member needs J whichever session tells it.
+    std::optional< int64_t > swap_point_due(std::size_t idx, uint64_t gen) const {
+        if (gen != gen_[idx].load(std::memory_order_acquire)) return std::nullopt;
+        auto const v = swap_due_[idx].load(std::memory_order_acquire);
+        return v == 0 ? std::nullopt : std::optional< int64_t >{v - 2};
+    }
+    void swap_point_delivered(std::size_t idx, uint64_t gen, int64_t J) {
+        if (gen != gen_[idx].load(std::memory_order_acquire)) return;
+        int64_t due = J + 2;
+        swap_due_[idx].compare_exchange_strong(due, 0, std::memory_order_acq_rel);
     }
     uint64_t generation(std::size_t idx) const { return gen_[idx].load(std::memory_order_acquire); }
     // After reset(): adopt the generation the client's member set holds for slot `idx` (it survives re-login).
@@ -440,6 +454,8 @@ private:
         floor_{}; // per member: synced_ must reach this to serve reads (L; J after a mid-session replace)
     std::array< std::atomic< uint64_t >, k_max_members >
         gen_{}; // per member: generation of the backend in this slot; replies from older generations are ignored
+    std::array< std::atomic< int64_t >, k_max_members >
+        swap_due_{}; // per member: J + 2 while the swap point J is undelivered (0: none); see swap_point_due
     // Per member: 0 = free, else (generation + 1) of the backend whose leg is outstanding.
     std::array< std::atomic< uint64_t >, k_max_members >
         ka_inflight_{}; // per member: a keep_alive is outstanding (the one-per-leg collapse)

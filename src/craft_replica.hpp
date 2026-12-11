@@ -115,6 +115,13 @@ public:
     // concurrently with it. A transport that needs no geometry ignores it.
     virtual void set_volume_geometry(uint32_t /*max_tx*/, uint32_t /*lba_size*/) {}
 
+    // The client swapped this member in for another at dLSN J (replace_member): every dLSN above J is sent here,
+    // and some at or below may have been, so the member can't tell J from the writes it gets. A member that joined
+    // empty needs it: it holds no slot at or below J until it fetched them, and is no evidence of any until then.
+    // Term-fenced (STALE_TERM). The client resends it until a reply says it landed. A transport whose replicas never
+    // join empty answers OK.
+    virtual async_status swap_point(::io_uring* /*q*/, client_hdr /*hdr*/, int64_t /*j*/) { co_return sisl::ok(); }
+
     // NOTE: the peer-facing verbs (get_lsns / get_rs_commit_lsn / fetch_data / truncate) deliberately do NOT live
     // here. Their caller is a REPLICA applying a RAFT entry, not a client -- see craft_peer.hpp.
 };

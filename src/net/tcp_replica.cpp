@@ -449,6 +449,26 @@ async_result< lsn_pair > CraftTcpReplica::keep_alive(::io_uring* q, client_hdr h
     co_return lsn_pair{r->commit_lsn, r->last_append_lsn};
 }
 
+async_status CraftTcpReplica::swap_point(::io_uring* q, client_hdr hdr, int64_t j) {
+    if (auto* conn = conn_for(q)) { // ── on-ring data path, like keep_alive ──
+        if (!conn->ready_at(hdr.term)) {
+            if (auto e = co_await bind_ring(*conn, hdr)) co_return std::unexpected(*e);
+        }
+        auto r = co_await conn->swap_point(j, hdr.commit_lsn, hdr.all_committed_lsn);
+        if (!r) co_return std::unexpected(net_to_error(r.error()));
+        if (*r != wire::status::ok) co_return std::unexpected(status_to_error(*r));
+        co_return sisl::ok();
+    }
+
+    auto ev = hop();
+    co_await *ev;
+    if (auto e = ensure_bound(hdr.term, hdr.client_token)) co_return std::unexpected(*e);
+    auto r = conn_.swap_point(j, hdr.commit_lsn, hdr.all_committed_lsn);
+    if (!r) co_return std::unexpected(on_net_fault(r.error()));
+    if (*r != wire::status::ok) co_return std::unexpected(status_to_error(*r));
+    co_return sisl::ok();
+}
+
 async_result< resolution_result > CraftTcpReplica::request_resolution(::io_uring* q, client_hdr hdr, int64_t upto) {
     // On-ring: this fires from the write path's failure branch, i.e. FROM a queue thread in async mode, so it
     // must not hop to a blocking round-trip. A round is slow leader work, but the pump demuxes replies by

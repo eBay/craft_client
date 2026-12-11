@@ -414,6 +414,11 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
 static async_status fire_keepalive(::io_uring* q, std::shared_ptr< craft_replica > h, client_hdr hdr,
                                    std::shared_ptr< read_route_map > route, std::size_t idx, uint64_t gen,
                                    leg_count leg) {
+    // A member swapped in still waiting for its swap point gets it first, on every keep_alive until it lands: it may
+    // be installing a snapshot (OFFLINE) for a while.
+    if (auto const j = route->swap_point_due(idx, gen)) {
+        if (auto const s = co_await h->swap_point(q, hdr, *j); s) route->swap_point_delivered(idx, gen, *j);
+    }
     auto r = co_await h->keep_alive(q, hdr);
     if (r.has_value()) route->advance_synced(idx, gen, r->commit_lsn);
     route->end_keepalive(idx, gen);

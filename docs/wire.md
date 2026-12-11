@@ -80,6 +80,7 @@ the value alone is a direction check. The op set is far under 64, so a single by
 | `FETCH_DATA` | 19 | | `FETCH_DATA_RSP` | 20 |
 | `AUTH_START` | 21 | | `AUTH_CHALLENGE` | 22 |
 | `AUTH_PROOF` | 23 | | `AUTH_RESULT` | 24 |
+| `SWAP_POINT` | 25 | | `SWAP_POINT_RSP` | 26 |
 
 1-14 are the client plane. 15-16 create a volume (bootstrap). 17-20 are the peer plane, replica to replica (see
 *Peer plane (wire v2)*). 21-24 are the connection-phase AUTH exchange (see *Authentication*).
@@ -274,6 +275,25 @@ Explicit, term-fenced session teardown. Leader-only. The leader commits an `Inte
 session on every replica; later IO from this client is fenced `STALE_TERM`.
 
 Request operation header (16 bytes): the common request header. No body. Response carries `status` only.
+
+### SWAP_POINT (request op = 25, response op = 26)
+
+The client swapped this member in for another (`replace_member`) at dLSN J: J is the highest dLSN it had reserved
+when it published the new member set. Every dLSN above J is sent to this member; some at or below J may have been
+too (a write that reserved its dLSN before J was read but loaded the member set after), so the member can't tell J
+from the writes it gets. A member that joined its group empty holds no slot at or below J until it fetched them from
+its peers, and is no evidence of any until then. The client sends it on its keep_alive drive to that member, before
+the keep_alive, until a reply says `ok`: the member may be installing a snapshot meanwhile. Term-fenced. A server
+whose replicas never join empty answers `ok` and ignores it.
+
+Request operation header (24 bytes):
+
+| offset | size | field | notes |
+|---|---|---|---|
+| 0 | 16 | common request header | `commit_lsn`, `all_committed_lsn` |
+| 16 | 8 | `swap_point` (i64) | J; -1 if the client had reserved none |
+
+No request body. Response carries `status` only.
 
 ### RESOLVE (request op = 13, response op = 14)
 

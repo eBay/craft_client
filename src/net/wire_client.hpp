@@ -126,6 +126,10 @@ public:
     // last_append_lsn}. The timer-less liveness drive's carrier, and CRAFT's only commit verb.
     std::expected< lsn_reply, net_error > keep_alive(int64_t commit_lsn = -1, int64_t all_committed_lsn = -1);
 
+    // The client's swap point J for this member (replace_member); status only.
+    std::expected< wire::status, net_error > swap_point(int64_t j, int64_t commit_lsn = -1,
+                                                        int64_t all_committed_lsn = -1);
+
     // Client-requested resolution round: ask the leader to resolve every unresolved slot <= `upto` now
     // (fill from a holder or verdict Empty). Leader-only; the reply lists the Empty verdicts.
     std::expected< resolve_reply, net_error > resolve(int64_t upto, int64_t commit_lsn = -1,

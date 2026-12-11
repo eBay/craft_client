@@ -47,6 +47,8 @@ std::optional< std::size_t > op_hdr_size(uint8_t op_code) noexcept {
         sizeof(auth_challenge_rsp),    // 22 auth_challenge
         sizeof(auth_proof_req),        // 23 auth_proof
         sizeof(auth_result_rsp),       // 24 auth_result
+        sizeof(swap_point_req),        // 25 swap_point
+        0,                             // 26 swap_point_rsp (status only)
     };
     static_assert(std::size(k) == static_cast< std::size_t >(op::k_max_op) + 1,
                   "op_hdr_size table and op::k_max_op disagree -- a new opcode was added without a header size, "

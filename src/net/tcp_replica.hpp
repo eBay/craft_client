@@ -91,6 +91,7 @@ public:
     async_result< read_result > read(::io_uring* q, client_hdr hdr, int64_t read_lsn, uint64_t addr, uint64_t len,
                                      sisl::sg_list dest) override;
     async_result< lsn_pair > keep_alive(::io_uring* q, client_hdr hdr) override;
+    async_status swap_point(::io_uring* q, client_hdr hdr, int64_t j) override;
     // The client-requested resolution round. It fires MID-SESSION, from the write path's failure branch -- a
     // queue thread in async mode -- so on-ring it rides that queue's data connection like keep_alive (replies
     // demux by request_id; the server handles a connection's ops concurrently, so the slow round blocks
