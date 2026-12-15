@@ -378,6 +378,7 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
     for (int pass = 0; pass < 2; ++pass) {
         if (pass == 1) {
             if (skipped == 0) break;
+            ms = members(); // pass 0 can span a replace_member; probe the slots' current backends
             std::vector< async_result< lsn_pair > > probes;
             for (std::size_t i = 0; i < n; ++i)
                 if (skipped & (uint64_t{1} << i))
@@ -385,8 +386,11 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
             auto const acks = co_await sisl::async::when_all(std::move(probes));
             for (std::size_t i = 0, k = 0; i < n; ++i) {
                 if (!(skipped & (uint64_t{1} << i))) continue;
-                if (acks[k].has_value()) route_->advance_synced(i, ms->gens[i], acks[k]->commit_lsn);
-                ++k;
+                auto const& ack = acks[k++];
+                if (ack.has_value())
+                    route_->advance_synced(i, ms->gens[i], ack->commit_lsn);
+                else if (ack.error() == make_error_condition(craft_error::STALE_TERM))
+                    co_return std::unexpected(ack.error());
             }
         }
         for (std::size_t hop = 0; hop < n; ++hop) {
