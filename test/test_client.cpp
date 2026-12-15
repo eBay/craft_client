@@ -1066,6 +1066,36 @@ TEST(CraftClient, ReadDrivesKeepAliveToSkippedLegs) {
     EXPECT_GE(total_ka(), 2u) << "the two legs the read skipped each got a (fire-and-forget) keep_alive";
 }
 
+// A member the client last heard from while it was behind, and that has caught up since without any client IO to it,
+// still serves a read when every member it was routed around for is down.
+TEST(CraftClient, ReadRefreshesAnIneligibleMemberBeforeFailing) {
+    auto cl = make_cluster(3);
+    cl.set.replicas[1]->set_up(false);
+    std::vector< std::vector< uint8_t > > vals;
+    for (uint64_t b = 0; b < 4; ++b) {
+        vals.push_back(page_of(static_cast< uint8_t >(0x30 + b)));
+        ASSERT_TRUE(wr(*cl.client, b, vals.back()));
+    }
+    cl.set.replicas[1]->set_up(true);
+
+    // The model's login brings a live member current at once, so member 1's stale view comes from its admission
+    // probes timing out instead of from a behind reply.
+    ASSERT_TRUE(rg(cl.client->logout()).has_value());
+    cl.set.net->set_op_timeout(std::chrono::milliseconds{20});
+    cl.set.replicas[1]->set_delay(std::chrono::milliseconds{50});
+    ASSERT_TRUE(rg(cl.client->login(TOKEN)).has_value());
+    cl.set.replicas[1]->set_delay(std::chrono::milliseconds{0});
+    cl.set.net->set_op_timeout(std::chrono::milliseconds{0});
+    ASSERT_FALSE(cl.client->route_caught_up(1));
+    ASSERT_GE(cl.set.replicas[1]->stats().commit_lsn, cl.client->commit_lsn()) << "member 1 is current server-side";
+
+    cl.set.replicas[0]->set_up(false);
+    cl.set.replicas[2]->set_up(false);
+    for (uint64_t b = 0; b < 4; ++b)
+        EXPECT_EQ(rd(*cl.client, b), vals[b]) << "block " << b;
+    EXPECT_TRUE(cl.client->route_caught_up(1));
+}
+
 namespace {
 
 // Delegates to a real replica; with `reject` set, every data-path verb fails as a replica that refused the

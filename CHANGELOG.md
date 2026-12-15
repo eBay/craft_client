@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same rings carry the new session. Whether to log in again is the driver's call (see `client.hpp`).
 
 ### Fixed
+- **A read no longer fails while a current member could serve it.** A member's read eligibility only moves on a reply,
+  and the client sends nothing to an idle member, so a member that was behind at login and caught up afterwards stayed
+  ineligible until the client's next IO to it. With the other members then down, a read skipped it, failed on the rest
+  and returned `NO_QUORUM`. A read that fails now refreshes the members it found ineligible with a keep_alive and
+  retries them once before failing.
 - **A write that fails because its session ended reports `STALE_TERM`**, even when another leg failed differently.
   With one member down as the session ended, the legs came back `[STALE_TERM, STALE_TERM, REPLICA_DOWN]` and the
   write reported the last one, so a driver that re-establishes the session on `STALE_TERM` never did. Reads already
