@@ -374,47 +374,72 @@ async_result< size_t > craft_client::read(::io_uring* q, uint64_t addr, uint64_t
     std::size_t const start = read_rotor % n;
     bool any_eligible = false;
     std::error_condition last_err{};
-    for (std::size_t hop = 0; hop < n; ++hop) {
-        std::size_t const idx = (start + hop) % n;
-        if (!route_->eligible(idx, addr, len, Hmax)) continue;
-        // The router's state for slot `idx` describes the slot's CURRENT backend. If a replace_member ran since
-        // `ms` was loaded (a failover hop can wait out a whole op timeout), the eligibility just computed may be
-        // the new member's while ms->backends[idx] is the old one: reload and re-check, or skip the slot if the
-        // new snapshot is not published yet. Checked AFTER eligible(): begin_replace bumps the generation before
-        // touching any eligibility input, so an eligible() that saw the new member's state sees the new gen here.
-        if (route_->generation(idx) != ms->gens[idx]) {
-            ms = members();
-            if (route_->generation(idx) != ms->gens[idx] || !route_->eligible(idx, addr, len, Hmax) ||
-                route_->generation(idx) != ms->gens[idx])
+    uint64_t skipped = 0; // members the first pass found ineligible and never tried
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            if (skipped == 0) break;
+            ms = members(); // pass 0 can span a replace_member; probe the slots' current backends
+            std::vector< async_result< lsn_pair > > probes;
+            for (std::size_t i = 0; i < n; ++i)
+                if (skipped & (uint64_t{1} << i))
+                    probes.push_back(keep_alive_with_swap_point(q, ms->backends[i], hdr, route_, i, ms->gens[i]));
+            auto const acks = co_await sisl::async::when_all(std::move(probes));
+            for (std::size_t i = 0, k = 0; i < n; ++i) {
+                if (!(skipped & (uint64_t{1} << i))) continue;
+                auto const& ack = acks[k++];
+                if (ack.has_value())
+                    route_->advance_synced(i, ms->gens[i], ack->commit_lsn);
+                else if (ack.error() == make_error_condition(craft_error::STALE_TERM))
+                    co_return std::unexpected(ack.error());
+            }
+        }
+        for (std::size_t hop = 0; hop < n; ++hop) {
+            std::size_t const idx = (start + hop) % n;
+            if (pass == 1 && !(skipped & (uint64_t{1} << idx))) continue;
+            if (!route_->eligible(idx, addr, len, Hmax)) {
+                if (pass == 0) skipped |= uint64_t{1} << idx;
                 continue;
-        }
-        if (!any_eligible) read_rotor = idx + 1; // next read on this queue thread starts at the following peer
-        any_eligible = true;
+            }
+            // The router's state for slot `idx` describes the slot's CURRENT backend. If a replace_member ran since
+            // `ms` was loaded (a failover hop can wait out a whole op timeout), the eligibility just computed may be
+            // the new member's while ms->backends[idx] is the old one: reload and re-check, or skip the slot if the
+            // new snapshot is not published yet. Checked AFTER eligible(): begin_replace bumps the generation before
+            // touching any eligibility input, so an eligible() that saw the new member's state sees the new gen here.
+            if (route_->generation(idx) != ms->gens[idx]) {
+                ms = members();
+                if (route_->generation(idx) != ms->gens[idx] || !route_->eligible(idx, addr, len, Hmax) ||
+                    route_->generation(idx) != ms->gens[idx])
+                    continue;
+            }
+            if (pass == 0 && !any_eligible)
+                read_rotor = idx + 1; // next read on this queue thread starts at the following peer
+            any_eligible = true;
 
-        auto r = co_await issue_plan(q, ms->backends[idx], hdr, *plan, addr, len, dest);
-        if (r.has_value()) {
-            // The reply piggybacked the serving member's watermarks: feed them to the router (this is what
-            // makes "the leg we served is fresh" literally true), then top up every leg this read did NOT
-            // touch with a keep_alive (one outstanding per leg) so their sessions and watermarks refresh too.
-            route_->advance_synced(idx, ms->gens[idx], r->commit_lsn);
-            drive_keepalives(q, idx);
-            co_return len;
-        }
+            auto r = co_await issue_plan(q, ms->backends[idx], hdr, *plan, addr, len, dest);
+            if (r.has_value()) {
+                // The reply piggybacked the serving member's watermarks: feed them to the router (this is what
+                // makes "the leg we served is fresh" literally true), then top up every leg this read did NOT
+                // touch with a keep_alive (one outstanding per leg) so their sessions and watermarks refresh too.
+                route_->advance_synced(idx, ms->gens[idx], r->commit_lsn);
+                drive_keepalives(q, idx);
+                co_return len;
+            }
 
-        last_err = r.error();
-        bool const transport_failure = (last_err == make_error_condition(craft_error::REPLICA_DOWN)) ||
-            (last_err == std::make_error_condition(std::errc::timed_out)) || auth_rejected(last_err) ||
-            // Reads are not leader-only, so NOT_LEADER here is this member's HELO refusing to bind.
-            (last_err == make_error_condition(craft_error::NOT_LEADER));
-        if (!transport_failure) co_return std::unexpected(last_err);
-        // else: this holder is unreachable right now; try the next eligible member.
+            last_err = r.error();
+            bool const transport_failure = (last_err == make_error_condition(craft_error::REPLICA_DOWN)) ||
+                (last_err == std::make_error_condition(std::errc::timed_out)) || auth_rejected(last_err) ||
+                // Reads are not leader-only, so NOT_LEADER here is this member's HELO refusing to bind.
+                (last_err == make_error_condition(craft_error::NOT_LEADER));
+            if (!transport_failure) co_return std::unexpected(last_err);
+            // else: this holder is unreachable right now; try the next eligible member.
+        }
     }
 
-    // No eligible member served it. NOT_ELIGIBLE if none was eligible at all (the winner's holders are all
-    // behind/excluded); NO_QUORUM if holders existed but every one failed the transport. Either way, refresh every
-    // leg's watermark (one outstanding keep_alive per leg) so a member that has caught up -- e.g. one swapped in
-    // by replace_member, or the only member of an N=1 client -- is admitted by the next read, without needing a
-    // write, a flush or an idle probe to happen first.
+    // No eligible member served it, even after the ones first found ineligible were refreshed and retried: a member's
+    // watermark only moves on a reply, so one idle since it caught up would otherwise be turned away on stale info.
+    // NOT_ELIGIBLE if none was eligible at all (the winner's holders are all behind/excluded); NO_QUORUM if holders
+    // existed but every one failed the transport. Either way, refresh every leg's watermark (one outstanding
+    // keep_alive per leg) for the next read.
     drive_keepalives(q, n);
     co_return std::unexpected(any_eligible ? make_error_condition(craft_error::NO_QUORUM)
                                            : make_error_condition(craft_error::NOT_ELIGIBLE));
